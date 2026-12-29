@@ -86,6 +86,18 @@ Bei Port **80** brauchen die iPads gar keine Portnummer (`192.168.178.23` genüg
 
 Der Browser merkt sich Daten getrennt je Port. Nach einem Wechsel holt die Lehrkraft-Ansicht die Zeitstrahlen deshalb automatisch aus `daten/zeitstrahlen/` zurück.
 
+## Mit der Schulapp-Zentrale
+
+Läuft die Werkstatt in der [Schulapp-Zentrale](https://github.com/Obi-Wahn/schulapp-control-center), gibt die Zentrale ihr beim Start ein Geheimnis mit (Umgebungsvariable `ZEITSTRAHL_ZENTRALE_SCHLUESSEL`, mindestens 32 Zeichen). Dann kennt die Werkstatt die Lehrkräfte und Klassen der Zentrale:
+
+- **Lehrkräfte** kommen über **Admin-Bereich** in der Zentrale ohne Passwort in die Lehrkraft-Ansicht. Jede Lehrkraft hat eigene Zeitstrahlen, die nur sie sieht. Oben wählt sie die Klasse: Thema, Kategorien, der freigegebene Zeitstrahl und die Schüler-Zeitstrahlen gehören zur Klasse. Im Browser bleibt dabei nichts liegen, alles wird auf dem Server gespeichert.
+- **Kinder** kommen über die Kachel auf der Startseite der Zentrale direkt in ihre Klasse. Hat die Klasse eine Kinderliste, sind sie angemeldet: Die Gruppe tippt ihre Mitglieder aus der Namensliste an und findet ihre Zeitstrahlen unter **Eure Zeitstrahlen**, ohne Code, auch auf einem anderen iPad. Ohne Kinderliste bleibt es beim Code, aber nur innerhalb der Klasse. Wer die Schülerseite ohne die Zentrale öffnet, wird dorthin geschickt.
+- **Alle abmelden** in der Zentrale meldet die Kinder der Klasse auch hier ab.
+- **Admins** sehen alle Klassen und dazu **Bisherige Daten**: Thema und Schüler-Zeitstrahlen von vor der Umstellung. Beim ersten Öffnen als Admin werden die bisherigen Zeitstrahlen der Lehrkraft einmal in das Admin-Konto kopiert; das Original in `daten/zeitstrahlen/` bleibt liegen.
+- **Notzugang:** Am Laptop selbst und mit dem Passwort aus `einstellungen.txt` geht es weiter wie bisher, als Admin mit allen Klassen und den bisherigen Zeitstrahlen.
+
+Die Anmeldung läuft über einen Einmal-Schlüssel, den die Zentrale beim Öffnen an die Adresse hängt (`zentrale.html#zentrale=…`). Er ist mit dem Geheimnis unterschrieben, gilt eine Minute und nur einmal. Ohne Geheimnis bleibt alles wie oben beschrieben.
+
 ## Ohne Server
 
 `index.html` funktioniert auch per Doppelklick, ganz ohne Server, z. B. zum Vorbereiten zu Hause. Dann fehlen nur „Unterricht“ und die Schüler-Zeitstrahlen. Auch die Schülerseite `beitrag.html` läuft per Doppelklick: Dort tragen die Schüler das Thema selbst ein und speichern ihren Zeitstrahl als Datei. Mit **Datei öffnen und weiterarbeiten** machen sie in der nächsten Stunde dort weiter. Die Lehrkraft liest die Datei über **Datei → Öffnen** ein.
@@ -159,10 +171,11 @@ Feste Farben haben die Kategorien Politik, Religion, Kultur, Technik, Wirtschaft
   - `archiv/`: gelöschte Abgaben
   - `zeitstrahlen/`: die Zeitstrahlen der Lehrkraft, je Zeitstrahl eine Datei, gelöschte in `zeitstrahlen/geloescht/`
   - `sicherungen/`: je Tag eine Kopie davon, die letzten 14
+  - mit der Schulapp-Zentrale zusätzlich `klassen/<Klasse>/` (je Klasse `aufgabe.json`, `abgaben/`, `archiv/`), `lehrkraefte/<Konto>/zeitstrahlen/` (die Zeitstrahlen jeder Lehrkraft) und deren Tageskopien in `sicherungen/lehrkraefte/<Konto>/`
 
   Nach Abschluss einer Unterrichtseinheit können `abgaben/` und `archiv/` gelöscht werden.
 - **Nur Vornamen:** Die Schülerseite fragt ausschließlich nach Vornamen.
-- **Getrennte Zugänge:** Lehrkraft-Ansicht, Übersicht der Abgaben und Sicherung sind nur am Laptop selbst erreichbar (`localhost`), an anderen Geräten nur nach Anmeldung mit dem Passwort. Gespeichert wird davon nur ein Hash in `einstellungen.txt`, falsche Passwörter werden nach zehn Versuchen pro Minute gesperrt. Festlegen oder ändern lässt es sich nur im Server-Fenster mit `node server.js --passwort`. Die Verbindung im Schulnetz ist nicht verschlüsselt (http). Deshalb ein Passwort wählen, das sonst nirgends benutzt wird. Die iPads sehen ausschließlich die Schülerseite. Eine Gruppe kann nur den eigenen Zeitstrahl laden und ändern, und nur mit ihrem Code. Falsch eingegebene Codes werden nach zehn Versuchen pro Minute gesperrt.
+- **Getrennte Zugänge:** Lehrkraft-Ansicht, Übersicht der Abgaben und Sicherung sind nur am Laptop selbst erreichbar (`localhost`), an anderen Geräten nur nach Anmeldung mit dem Passwort. Gespeichert wird davon nur ein Hash in `einstellungen.txt`, falsche Passwörter werden nach zehn Versuchen pro Minute gesperrt. Festlegen oder ändern lässt es sich nur im Server-Fenster mit `node server.js --passwort`. Die Verbindung im Schulnetz ist nicht verschlüsselt (http). Deshalb ein Passwort wählen, das sonst nirgends benutzt wird. Die iPads sehen ausschließlich die Schülerseite. Eine Gruppe kann nur den eigenen Zeitstrahl laden und ändern, und nur mit ihrem Code (mit der Schulapp-Zentrale und Kinderliste: nur, wer zur Gruppe gehört). Falsch eingegebene Codes werden nach zehn Versuchen pro Minute gesperrt.
 - **Keine externen Verbindungen:** Die Schriften liegen im Ordner `fonts/`, es wird nichts aus dem Internet geladen.
 - **Nicht ins Repository:** Der Ordner `daten/` und `einstellungen.txt` sind in `.gitignore` eingetragen und landen nie auf GitHub.
 
@@ -174,6 +187,7 @@ einstellungen.txt    Port und Passwort-Hash, legt der Server beim ersten Start a
 index.html           Lehrkraft-Ansicht
 beitrag.html         Schülerseite
 anmelden.html        Anmeldung für die Lehrkraft-Ansicht an einem anderen Gerät
+zentrale.html        Ankommen aus der Schulapp-Zentrale (mit js/zentrale.js)
 css/                 Gestaltung, lokale Schriften
 fonts/               Alegreya, Atkinson Hyperlegible, IBM Plex Mono (SIL Open Font License)
 js/parser.js         Text → Einträge: Datumsformate, v. Chr., Zeiträume, Kategorien, Tabellen (.csv)

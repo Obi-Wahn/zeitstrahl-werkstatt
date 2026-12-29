@@ -26,7 +26,14 @@
     </div>
   </header>
 
+  <section class="card z-gate" id="z-gate" aria-labelledby="z-gate-title" hidden>
+    <h1 id="z-gate-title">Bitte über die Startseite öffnen</h1>
+    <p>Öffne die Zeitstrahl-Werkstatt über die Startseite der Schulapp-Zentrale: Klassencode eingeben, deinen Namen antippen, dann die Kachel „Zeitstrahl-Werkstatt“.</p>
+    <p class="note">Wart ihr schon angemeldet? Dann hat eure Lehrkraft alle abgemeldet, oder die Anmeldung ist abgelaufen.</p>
+  </section>
+
   <section class="student-intro">
+    <p class="z-who" id="z-who" hidden></p>
     <p class="eyebrow" id="topic-label" hidden>Thema</p>
     <h1 id="topic-title">Mein Zeitstrahl</h1>
     <p class="task" id="task-text" hidden></p>
@@ -56,7 +63,8 @@
     <h2 id="group-title" class="vh">Angaben zum Zeitstrahl</h2>
     <div class="row3">
       <div class="field">
-        <label for="f-von">Erstellt von <span class="req" aria-hidden="true">*</span></label>
+        <label for="f-von" id="f-von-label">Erstellt von <span class="req" aria-hidden="true">*</span></label>
+        <div class="kat-choices gruppe" id="f-gruppe" role="group" aria-labelledby="f-von-label" aria-describedby="f-von-note" hidden></div>
         <input id="f-von" type="text" maxlength="120" autocomplete="off" placeholder="z. B. Lena und Tom" aria-describedby="f-von-note">
         <span class="note" id="f-von-note">Nur Vornamen angeben.</span>
       </div>
@@ -195,6 +203,13 @@
       </div>
       <span class="check" id="code-msg" aria-live="polite"></span>
     </form>
+
+    <div class="resume eigene" id="eigene" hidden>
+      <p class="eigene-title">Eure Zeitstrahlen</p>
+      <p class="note" id="eigene-empty">Noch keiner gespeichert. Nach dem ersten Speichern steht euer Zeitstrahl hier, auch auf einem anderen iPad.</p>
+      <ul class="eigene-list" id="eigene-list"></ul>
+      <span class="check" id="eigene-msg" aria-live="polite"></span>
+    </div>
 
     <button type="button" class="btn ghost danger" id="btn-new">Neuen Zeitstrahl beginnen</button>
   </section>
