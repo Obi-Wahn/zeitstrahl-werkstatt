@@ -1172,6 +1172,142 @@ async function zentraleLogout(req, res) {
   sendJson(res, 200, { ok: true, abgemeldet: n });
 }
 
+/* ---------- Sichern, Löschen und Einspielen einer Klasse durch die Zentrale ---------- */
+
+// Der Inhalt einer Klasse für die Zentrale: { "relativer/pfad": base64 }. Ohne Tageskopien:
+// Die liegen ohnehin nicht im Ordner der Klasse.
+const MAX_KLASSE = 400 * 1024 * 1024;
+async function klasseDateien(k) {
+  const out = {};
+  let size = 0;
+  async function walk(dir, rel) {
+    let entries = [];
+    try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch (e) { return; }
+    for (const e of entries) {
+      if (e.name.endsWith('.tmp')) continue;
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) await walk(path.join(dir, e.name), r);
+      else if (e.isFile()) {
+        const b = await fsp.readFile(path.join(dir, e.name));
+        size += b.length;
+        if (size > MAX_KLASSE) throw Object.assign(new Error('Die Klasse ist zu groß zum Sichern.'), { status: 413 });
+        out[r] = b.toString('base64');
+      }
+    }
+  }
+  await walk(k.dir, '');
+  return out;
+}
+
+// Was in einer Klasse steckt, für den Lösch-Dialog der Zentrale
+function klasseBeschreibung(k) {
+  const n = k.index.size;
+  return n === 1 ? '1 Zeitstrahl der Gruppen' : `${n} Zeitstrahlen der Gruppen`;
+}
+
+const SAFE_REL = /^[A-Za-z0-9._ äöüÄÖÜß()+-]{1,120}(\/[A-Za-z0-9._ äöüÄÖÜß()+-]{1,120}){0,3}$/;
+
+async function zentraleKlasse(req, res) {
+  const d = await readJson(req, Math.ceil(MAX_KLASSE * 1.4) + 64 * 1024);
+  const p = checkKey(d && d.key);
+  const liste = cleanList(p && p.klassen, 2);
+  if (!p || liste.length !== 1 || !String(p.rolle).startsWith('klasse-')) return sendJson(res, 403, { fehler: 'Ungültiger Schlüssel.' });
+  const { id, name } = liste[0];
+  return oneAfterAnother(`klasse:${id}`, async () => {
+    const k = klasseCtx(id, '');
+    if (p.rolle === 'klasse-sichern') {
+      const vorhanden = fs.existsSync(k.dir);
+      const dateien = vorhanden ? await klasseDateien(k) : {};
+      return sendJson(res, 200, { ok: true, dateien, beschreibung: vorhanden ? klasseBeschreibung(k) : '' });
+    }
+    if (p.rolle === 'klasse-loeschen') {
+      const beschreibung = fs.existsSync(k.dir) ? klasseBeschreibung(k) : '';
+      await klasseWeg(k);
+      console.log(`${time()}  Klasse gelöscht (Zentrale): ${k.name || id}`);
+      return sendJson(res, 200, { ok: true, beschreibung });
+    }
+    if (p.rolle === 'klasse-einspielen') {
+      const inhalt = typeof d.inhalt === 'string' ? d.inhalt : '';
+      const summe = crypto.createHash('sha256').update(inhalt).digest('hex');
+      if (typeof p.hash !== 'string' || p.hash.length !== 64 || !crypto.timingSafeEqual(Buffer.from(p.hash), Buffer.from(summe))) {
+        return sendJson(res, 403, { fehler: 'Ungültiger Schlüssel.' });
+      }
+      let dateien;
+      try { dateien = JSON.parse(Buffer.from(inhalt, 'base64').toString('utf8')); } catch (e) { dateien = null; }
+      if (!dateien || typeof dateien !== 'object' || Array.isArray(dateien)
+        || Object.keys(dateien).some((r) => !SAFE_REL.test(r) || r.split('/').some((t) => t === '.' || t === '..') || typeof dateien[r] !== 'string')) {
+        return sendJson(res, 400, { fehler: 'Die gesicherten Daten der Klasse sind beschädigt.' });
+      }
+      const neu = `${k.dir}.neu-${Date.now().toString(36)}`;
+      try {
+        for (const [r, b64] of Object.entries(dateien)) {
+          const ziel = path.join(neu, ...r.split('/'));
+          await fsp.mkdir(path.dirname(ziel), { recursive: true });
+          await fsp.writeFile(ziel, Buffer.from(b64, 'base64'));
+        }
+        await klasseWeg(k);
+        await fsp.mkdir(KLASSEN_DIR, { recursive: true });
+        await fsp.rename(neu, k.dir).catch(async (e) => { if (Object.keys(dateien).length) throw e; });
+      } catch (e) {
+        await fsp.rm(neu, { recursive: true, force: true }).catch(() => {});
+        throw e;
+      }
+      klasseCtx(id, name); // neu laden, Name aus der Zentrale
+      console.log(`${time()}  Klasse eingespielt (Zentrale): ${name || id}`);
+      return sendJson(res, 200, { ok: true });
+    }
+    return sendJson(res, 403, { fehler: 'Ungültiger Schlüssel.' });
+  });
+}
+
+// Eine Klasse ganz entfernen: Ordner, Übersicht im Speicher und die angemeldeten Kinder
+async function klasseWeg(k) {
+  if (!k.id) return;
+  klassen.delete(k.id);
+  for (const [token, s] of studentSessions) if (s.klasse.id === k.id) studentSessions.delete(token);
+  await fsp.rm(k.dir, { recursive: true, force: true });
+}
+
+// Ein Konto wurde in der Zentrale gelöscht: Seine eigenen Zeitstrahlen gehen an „an“
+// (den Admin, wie seine Klassen). Was dort schon gleich heißt, bekommt einen Zusatz.
+async function zentraleKonto(req, res) {
+  const d = await readJson(req, 64 * 1024);
+  const p = checkKey(d && d.key);
+  if (!p || p.rolle !== 'konto-uebergeben' || !SAFE_ID.test(String(p.id)) || !SAFE_ID.test(String(p.an)) || p.id === p.an) {
+    return sendJson(res, 403, { fehler: 'Ungültiger Schlüssel.' });
+  }
+  const alt = storeCtx(p.id);
+  const ziel = storeCtx(p.an);
+  const n = await oneAfterAnother(`konto:${p.id}`, () => oneAfterAnother(`konto:${p.an}`, async () => {
+    let names = [];
+    try { names = (await fsp.readdir(alt.dir)).filter((f) => f.endsWith('.json') && f !== ORDER_FILE); } catch (e) { /* keine */ }
+    await fsp.mkdir(ziel.dir, { recursive: true });
+    for (const f of names) {
+      let t = f;
+      for (let i = 2; fs.existsSync(path.join(ziel.dir, t)); i++) t = f.replace(/\.json$/, `-${i}.json`);
+      await fsp.rename(path.join(alt.dir, f), path.join(ziel.dir, t));
+    }
+    stores.delete(p.id);
+    stores.delete(p.an);
+    await fsp.rm(path.join(KONTEN_DIR, p.id), { recursive: true, force: true });
+    // Freigaben der Klassen zeigen jetzt auf das neue Konto
+    let ids = [];
+    try { ids = (await fsp.readdir(KLASSEN_DIR)).filter((x) => SAFE_ID.test(x)); } catch (e) { /* keine */ }
+    for (const id of ids) {
+      const k = klasseCtx(id);
+      const t = await readTask(k);
+      if (t.freigabeVon === p.id) {
+        const roh = JSON.parse(await fsp.readFile(k.task, 'utf8'));
+        roh.freigabeVon = p.an;
+        await writeAtomic(k.task, JSON.stringify(roh));
+      }
+    }
+    return names.length;
+  }));
+  console.log(`${time()}  Konto aufgelöst (Zentrale): ${n} Zeitstrahl(en) übernommen`);
+  sendJson(res, 200, { ok: true, uebernommen: n });
+}
+
 // Die Klasse eines Schüler-Geräts. Ohne Zentrale die eine Klasse in daten/.
 // Mit Zentrale nur nach der Anmeldung über die Zentrale, sonst null.
 function studentKlasse(req) {
@@ -1207,6 +1343,8 @@ async function handle(req, res) {
   if (p === '/api/info' && m === 'GET') return sendJson(res, 200, { app: 'zeitstrahl-werkstatt', zentrale: 1, zentraleAktiv: ZENTRALE });
   if (p === '/api/zentrale/anmelden' && m === 'POST') return zentraleLogin(req, res);
   if (p === '/api/zentrale/abmelden' && m === 'POST') return zentraleLogout(req, res);
+  if (p === '/api/zentrale/klasse' && m === 'POST') return zentraleKlasse(req, res);
+  if (p === '/api/zentrale/konto' && m === 'POST') return zentraleKonto(req, res);
   // Wer ist dieses Schüler-Gerät?
   if (p === '/api/ich' && m === 'GET') {
     const s = studentSession(req);

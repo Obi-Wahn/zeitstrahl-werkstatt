@@ -93,6 +93,8 @@ Läuft die Werkstatt in der [Schulapp-Zentrale](https://github.com/Obi-Wahn/schu
 - **Lehrkräfte** kommen über **Admin-Bereich** in der Zentrale ohne Passwort in die Lehrkraft-Ansicht. Jede Lehrkraft hat eigene Zeitstrahlen, die nur sie sieht. Oben wählt sie die Klasse: Thema, Kategorien, der freigegebene Zeitstrahl und die Schüler-Zeitstrahlen gehören zur Klasse. Im Browser bleibt dabei nichts liegen, alles wird auf dem Server gespeichert.
 - **Kinder** kommen über die Kachel auf der Startseite der Zentrale direkt in ihre Klasse. Hat die Klasse eine Kinderliste, sind sie angemeldet: Die Gruppe tippt ihre Mitglieder aus der Namensliste an und findet ihre Zeitstrahlen unter **Eure Zeitstrahlen**, ohne Code, auch auf einem anderen iPad. Ohne Kinderliste bleibt es beim Code, aber nur innerhalb der Klasse. Wer die Schülerseite ohne die Zentrale öffnet, wird dorthin geschickt.
 - **Alle abmelden** in der Zentrale meldet die Kinder der Klasse auch hier ab.
+- **Klasse sichern und löschen** in der Zentrale (etwa zum Schuljahreswechsel) sichert bzw. löscht hier den Ordner der Klasse mit; eine gesicherte Klasse lässt sich wieder einspielen.
+- **Konto löschen** in der Zentrale: Die eigenen Zeitstrahlen der Lehrkraft gehen an den Admin, wie ihre Klassen.
 - **Admins** sehen alle Klassen und dazu **Bisherige Daten**: Thema und Schüler-Zeitstrahlen von vor der Umstellung. Beim ersten Öffnen als Admin werden die bisherigen Zeitstrahlen der Lehrkraft einmal in das Admin-Konto kopiert; das Original in `daten/zeitstrahlen/` bleibt liegen.
 - **Notzugang:** Am Laptop selbst und mit dem Passwort aus `einstellungen.txt` geht es weiter wie bisher, als Admin mit allen Klassen und den bisherigen Zeitstrahlen.
 

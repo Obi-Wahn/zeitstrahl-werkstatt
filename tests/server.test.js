@@ -685,6 +685,44 @@ const dateienIn = (ordner) => (fs.existsSync(ordner) ? fs.readdirSync(ordner) : 
       assert.match(page.text, /Notzugang/);
     });
 
+    await test('Zentrale: Klasse sichern, löschen und wieder einspielen', async () => {
+      const post = (inhalt, body = {}) => request(s.port, 'POST', '/api/zentrale/klasse', { body: { key: schluessel(inhalt), ...body } });
+      assert.equal((await post({ rolle: 'abmelden', klassen: [K5A] })).status, 403);
+      assert.equal((await post({ rolle: 'klasse-sichern', klassen: [K5A, K6B] })).status, 403, 'nur eine Klasse je Schlüssel');
+      const gesichert = (await post({ rolle: 'klasse-sichern', klassen: [K5A] })).json;
+      assert.equal(gesichert.beschreibung, '1 Zeitstrahl der Gruppen');
+      const namen = Object.keys(gesichert.dateien);
+      assert.ok(namen.includes('aufgabe.json') && namen.includes('klasse.json') && namen.some((n) => n.startsWith('abgaben/')), namen.join());
+
+      const weg = await post({ rolle: 'klasse-loeschen', klassen: [K5A] });
+      assert.equal(weg.json.beschreibung, '1 Zeitstrahl der Gruppen');
+      assert.equal(fs.existsSync(path.join(dir, 'daten', 'klassen', 'k5a')), false);
+      assert.equal((await als(s.admin, 'k5a')('GET', '/api/abgaben')).json.abgaben.length, 0);
+
+      const inhalt = Buffer.from(JSON.stringify(gesichert.dateien)).toString('base64');
+      const hash = crypto.createHash('sha256').update(inhalt).digest('hex');
+      assert.equal((await post({ rolle: 'klasse-einspielen', klassen: [K5A], hash: '0'.repeat(64) }, { inhalt })).status, 403);
+      const boese = Buffer.from(JSON.stringify({ '../../boese.json': 'eA==' })).toString('base64');
+      const hb = crypto.createHash('sha256').update(boese).digest('hex');
+      assert.equal((await post({ rolle: 'klasse-einspielen', klassen: [K5A], hash: hb }, { inhalt: boese })).status, 400);
+      assert.equal(fs.existsSync(path.join(dir, 'boese.json')), false);
+      assert.equal((await post({ rolle: 'klasse-einspielen', klassen: [K5A], hash }, { inhalt })).status, 200);
+      assert.equal((await als(s.admin, 'k5a')('GET', '/api/abgaben')).json.abgaben.length, 1);
+      assert.equal((await als(s.admin, 'k5a')('GET', '/api/aufgabe')).json.thema, 'Reformation');
+    });
+
+    await test('Zentrale: Konto gelöscht, die eigenen Zeitstrahlen gehen an den Admin', async () => {
+      const post = (inhalt) => request(s.port, 'POST', '/api/zentrale/konto', { body: { key: schluessel(inhalt) } });
+      assert.equal((await post({ rolle: 'abmelden', id: 'mueller', an: 'wagner' })).status, 403);
+      assert.equal((await post({ rolle: 'konto-uebergeben', id: '../x', an: 'wagner' })).status, 403);
+      const r = await post({ rolle: 'konto-uebergeben', id: 'mueller', an: 'wagner' });
+      assert.equal(r.json.uebernommen, 1);
+      assert.deepEqual((await als(s.admin)('GET', '/api/sicherung')).json.timelines.map((x) => x.name).sort(), ['Luthers Weg', 'Reformation']);
+      assert.equal(fs.existsSync(path.join(dir, 'daten', 'lehrkraefte', 'mueller')), false);
+      // Die Freigabe in der 5a gehört jetzt dem Admin
+      assert.equal((await als(s.admin, 'k5a')('GET', '/api/aufgabe')).json.freigabeEigen, true);
+    });
+
     await s.stop();
   }
 
