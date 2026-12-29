@@ -28,6 +28,10 @@
     <div class="actions">
       <span id="save-status" class="status" role="status" aria-live="polite"></span>
       <button type="button" class="linkbtn backup-due" id="backup-due" hidden>Jetzt sichern</button>
+      <div class="klasse-wahl" id="klasse-wahl" hidden>
+        <label for="klasse-select" class="vh">Klasse</label>
+        <select id="klasse-select" title="Klasse wählen: Thema, Freigabe und Schüler-Zeitstrahlen gehören zur Klasse"></select>
+      </div>
       <div class="klasse" id="klasse" role="group" aria-label="Klasse" hidden>
         <button type="button" class="btn connect-btn">Unterricht</button>
         <button type="button" class="btn" id="btn-abgaben">Schüler-Zeitstrahlen <span class="count" id="abgaben-count" hidden></span></button>
@@ -56,6 +60,7 @@
           <button type="button" role="menuitem" data-act="print-blank">Lückenbild drucken (A4 quer)</button>
         </div>
       </div>
+      <span class="who" id="who" hidden></span>
       <button type="button" class="btn ghost" id="btn-logout" hidden>Abmelden</button>
       <button type="button" id="btn-present" class="btn primary">Tafelbild</button>
     </div>
@@ -230,6 +235,7 @@
           <p class="connect-hint">Geräte und Laptop müssen im selben WLAN sein.</p>
         </div>
       </div>
+      <p id="connect-zentrale" class="connect-zentrale" hidden>Die Klasse öffnet die Werkstatt über die Startseite der Schulapp-Zentrale: Klassencode eingeben und die Kachel „Zeitstrahl-Werkstatt“ antippen. Sie kommt dann direkt in diese Klasse.</p>
       <p id="connect-none" class="connect-none" hidden>Der Laptop ist mit keinem Netzwerk verbunden. Bitte mit dem WLAN verbinden und den Dialog erneut öffnen.</p>
     </section>
     <div class="unterricht-side">

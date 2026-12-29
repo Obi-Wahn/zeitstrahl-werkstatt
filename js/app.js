@@ -48,7 +48,8 @@
   const newId = () => 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   // Lehrkraft-Ansicht an einem anderen Gerät (Lehrer-PC), angemeldet mit Passwort.
   // Dort bleibt nichts im Browser liegen, alles kommt vom Laptop und geht dorthin zurück.
-  const REMOTE = location.pathname === '/lehrkraft';
+  // Über die Schulapp-Zentrale angemeldet gilt dasselbe, auch am Laptop selbst (siehe start).
+  let REMOTE = location.pathname === '/lehrkraft';
 
   /* ---------- Speicher ---------- */
 
@@ -145,12 +146,14 @@
     if (!d) return freshState();
     // Jedes Gerät zeigt wieder den Zeitstrahl, den es zuletzt gezeigt hat
     let shown = '';
-    try { shown = localStorage.getItem(SHOWN_KEY) || ''; } catch (e) { /* egal */ }
+    try { shown = localStorage.getItem(shownKey()) || ''; } catch (e) { /* egal */ }
     if (d.timelines.some((t) => t.id === shown)) d.activeId = shown;
     return d;
   }
+  // Mit Zentrale merkt sich jedes Konto auf diesem Gerät seinen eigenen Zeitstrahl
+  const shownKey = () => (server.z ? `${SHOWN_KEY}:${server.z.konto || 'notzugang'}` : SHOWN_KEY);
   function rememberShown() {
-    try { localStorage.setItem(SHOWN_KEY, state.activeId); } catch (e) { /* egal */ }
+    try { localStorage.setItem(shownKey(), state.activeId); } catch (e) { /* egal */ }
   }
 
   let storageOk = true;
@@ -233,6 +236,8 @@
   const API_HEADERS = { 'X-Zeitstrahl': 'lehrkraft' };
   const server = {
     on: false, info: null, offline: false, ready: false, abgaben: [], known: new Map(), task: { thema: '', auftrag: '', kategorien: [] }, stand: null,
+    z: null, // mit Schulapp-Zentrale: { konto, name, admin, klassen }
+    klasse: '', // gewählte Klasse (Kennung), leer = bisherige Daten
   };
 
   // Am Lehrer-PC: Nach einem Neustart des Servers oder einem neuen Passwort neu anmelden
@@ -258,6 +263,7 @@
       if (!res.ok) return;
       server.info = await res.json();
       server.on = true;
+      server.z = server.info.zentrale || null;
     } catch (e) {
       /* kein Klassenserver */
     } finally {
@@ -326,9 +332,65 @@
     renderServerUi();
   }
 
+  /* ---------- Klasse wählen (mit Schulapp-Zentrale) ---------- */
+
+  // Die eigenen Zeitstrahlen gehören dem Konto, Thema, Freigabe und Schüler-Zeitstrahlen der Klasse.
+  // Admins sehen zusätzlich die bisherigen Daten von vor der Zentrale.
+  const klasseKey = () => `zeitstrahl-werkstatt-klasse:${server.z.konto || 'notzugang'}`;
+  function klassenOptionen() {
+    const list = (server.z.klassen || []).map((k) => ({ id: k.id, name: k.name }));
+    if (server.z.admin) list.push({ id: '', name: 'Bisherige Daten' });
+    return list;
+  }
+  const klasseName = () => {
+    const k = server.z && klassenOptionen().find((o) => o.id === server.klasse);
+    return k ? k.name : '';
+  };
+  function setKlasse(id) {
+    server.klasse = id;
+    API_HEADERS['X-Klasse'] = id;
+  }
+  function chooseKlasse() {
+    if (!server.z) return;
+    const opts = klassenOptionen();
+    let want = null;
+    try { want = localStorage.getItem(klasseKey()); } catch (e) { /* egal */ }
+    if (!opts.some((o) => o.id === want)) want = opts.length ? opts[0].id : '';
+    setKlasse(want);
+  }
+  function renderKlasseSelect() {
+    $('klasse-wahl').hidden = !server.z;
+    if (!server.z) return;
+    const opts = klassenOptionen();
+    const sel = $('klasse-select');
+    sel.innerHTML = opts.length
+      ? opts.map((o) => `<option value="${Layout.esc(o.id)}">${Layout.esc(o.name)}</option>`).join('')
+      : '<option value="">Noch keine Klasse</option>';
+    sel.value = server.klasse;
+    sel.disabled = !opts.length;
+    const who = $('who');
+    who.hidden = !server.z.name;
+    who.textContent = server.z.name || '';
+  }
+  async function switchKlasse(id) {
+    setKlasse(id);
+    try { localStorage.setItem(klasseKey(), id); } catch (e) { /* egal */ }
+    server.abgaben = [];
+    server.known = new Map();
+    server.ready = false;
+    if (studentView) await switchTo(state.activeId);
+    renderAbgabenList();
+    renderServerUi();
+    await loadTask();
+    applyTask();
+    await pollAbgaben();
+    toast(`Klasse „${klasseName()}“: Thema, Freigabe und Schüler-Zeitstrahlen dieser Klasse.`);
+  }
+
   function renderServerUi() {
     const n = server.abgaben.length;
     $('klasse').hidden = !server.on;
+    renderKlasseSelect();
     $('btn-abgaben').firstChild.textContent = server.offline ? 'Server nicht erreichbar ' : 'Schüler-Zeitstrahlen ';
     $('abgaben-count').textContent = n;
     $('abgaben-count').hidden = !n || server.offline;
@@ -774,13 +836,17 @@
   function renderFreigabe() {
     const sel = $('task-freigabe');
     const id = server.task.freigabe || '';
-    sel.innerHTML = '<option value="">keiner</option>' + state.timelines
-      .map((t) => `<option value="${Layout.esc(t.id)}">${Layout.esc(displayName(t))}</option>`).join('');
-    sel.value = state.timelines.some((t) => t.id === id) ? id : '';
+    // Hat eine andere Lehrkraft der Klasse einen Zeitstrahl freigegeben, steht er als eigener Eintrag da
+    const fremd = id && server.task.freigabeEigen === false;
+    sel.innerHTML = '<option value="">keiner</option>'
+      + (fremd ? '<option value="__fremd">Zeitstrahl einer anderen Lehrkraft</option>' : '')
+      + state.timelines.map((t) => `<option value="${Layout.esc(t.id)}">${Layout.esc(displayName(t))}</option>`).join('');
+    sel.value = fremd ? '__fremd' : state.timelines.some((t) => t.id === id) ? id : '';
   }
 
   async function saveFreigabe() {
     const id = $('task-freigabe').value;
+    if (id === '__fremd') return;
     try {
       server.task = await api('api/aufgabe', { method: 'PUT', body: JSON.stringify({ freigabe: id }) });
       const t = state.timelines.find((x) => x.id === id);
@@ -801,9 +867,12 @@
     $('task-kategorien').value = (server.task.kategorien || []).join(', ');
     renderTaskState();
     renderFreigabe();
-    $('connect-grid').hidden = !ips.length;
-    $('connect-none').hidden = ips.length > 0;
-    if (ips.length) {
+    $('connect-title').textContent = server.z && klasseName() ? `Unterricht · ${klasseName()}` : 'Unterricht';
+    // Mit Zentrale kommen die Kinder über deren Startseite, angemeldet und in der richtigen Klasse
+    $('connect-zentrale').hidden = !server.z;
+    $('connect-grid').hidden = !ips.length || !!server.z;
+    $('connect-none').hidden = ips.length > 0 || !!server.z;
+    if (ips.length && !server.z) {
       const hostPort = (ip) => (port === 80 ? ip : `${ip}:${port}`); // Port 80 muss man nicht eintippen
       $('connect-qr').innerHTML = qrSvg(`http://${hostPort(ips[0])}/`);
       $('connect-url').textContent = hostPort(ips[0]); // Safari ergänzt http:// selbst
@@ -2143,6 +2212,7 @@
     $('btn-sperre').addEventListener('click', toggleSperre);
     $('zugang-close').addEventListener('click', () => $('zugang').close());
     $('btn-logout').addEventListener('click', logout);
+    $('klasse-select').addEventListener('change', (e) => switchKlasse(e.target.value));
     $('sp-copy').addEventListener('click', copyStudentView);
     $('sp-del').addEventListener('click', deleteStudentView);
     $('btn-sort').addEventListener('click', openSort);
@@ -2202,6 +2272,10 @@
     applyTheme(savedTheme, false);
 
     await detectServer();
+    if (server.z) {
+      REMOTE = true; // Konten aus der Zentrale speichern nur auf dem Server, nie im Browser
+      chooseKlasse();
+    }
     state = await loadState();
     reparse();
     loadEditor();

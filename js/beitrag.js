@@ -30,7 +30,8 @@
 
   // Der eigene Zeitstrahl. id und code vergibt der Server beim ersten Speichern.
   // geloescht: Die Lehrkraft hat den gespeicherten Zeitstrahl gelöscht, die Gruppe entscheidet, ob er neu gespeichert wird.
-  const emptyWork = () => ({ id: '', code: '', thema: '', titel: '', von: '', status: '', saved: '', rev: 0, savedRev: 0, rueckmeldung: '', geloescht: false, entries: [] });
+  // mitglieder: Kennungen der Kinder der Gruppe (nur angemeldet über die Schulapp-Zentrale)
+  const emptyWork = () => ({ id: '', code: '', thema: '', titel: '', von: '', mitglieder: [], status: '', saved: '', rev: 0, savedRev: 0, rueckmeldung: '', geloescht: false, entries: [] });
   let work = emptyWork();
   let task = { thema: '', auftrag: '', kategorien: [], gesperrt: false };
   let serverMode = false;
@@ -41,6 +42,9 @@
   let pollTimer = 0;
   let online = true;
   let localWarned = false;
+  // Mit Schulapp-Zentrale: wer an diesem Gerät angemeldet ist ({ zentrale, angemeldet, rolle, klasse, kind, kinder })
+  let me = null;
+  const kid = () => !!(me && me.kind);
 
   const dirty = () => work.rev !== work.savedRev;
 
@@ -60,9 +64,12 @@
 
   /* ---------- Auf diesem Gerät zwischenspeichern ---------- */
 
+  // Teilen sich Kinder ein iPad, hat jedes Kind (bzw. jede Klasse) einen eigenen Entwurf
+  const draftKey = () => (me && me.angemeldet ? `${DRAFT_KEY}:${me.klasse.id}:${me.kind ? me.kind.id : 'klasse'}` : DRAFT_KEY);
+
   function saveLocal() {
     try {
-      localStorage.setItem(DRAFT_KEY, JSON.stringify(work));
+      localStorage.setItem(draftKey(), JSON.stringify(work));
     } catch (e) {
       if (!localWarned) {
         localWarned = true;
@@ -73,10 +80,11 @@
 
   function loadLocal() {
     try {
-      const d = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null');
+      const d = JSON.parse(localStorage.getItem(draftKey()) || 'null');
       if (d && Array.isArray(d.entries)) {
         work = Object.assign(emptyWork(), d, {
           entries: d.entries.filter((e) => e && typeof e.titel === 'string' && typeof e.datum === 'string'),
+          mitglieder: Array.isArray(d.mitglieder) ? d.mitglieder.filter((x) => typeof x === 'string') : [],
         });
       }
     } catch (e) { /* kein Entwurf */ }
@@ -110,9 +118,57 @@
   }
 
   function fillGroup() {
+    if (kid()) renderGruppe();
     $('f-von').value = work.von;
     $('f-titel').value = work.titel;
     $('f-thema').value = work.thema;
+  }
+
+  /* ---------- Gruppe aus der Namensliste (angemeldet über die Zentrale) ---------- */
+
+  // Wer angemeldet ist, gehört immer dazu. Die anderen tippt die Gruppe an.
+  function groupIds() {
+    const ids = new Set(work.mitglieder);
+    ids.add(me.kind.id);
+    return me.kinder.filter((c) => ids.has(c.id)).map((c) => c.id);
+  }
+  const namesText = (list) => (list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} und ${list[list.length - 1]}`);
+  function applyGruppe() {
+    work.mitglieder = groupIds();
+    const names = new Map(me.kinder.map((c) => [c.id, c.name]));
+    work.von = namesText(work.mitglieder.map((id) => names.get(id)));
+  }
+  function renderGruppe() {
+    applyGruppe();
+    const box = $('f-gruppe');
+    box.textContent = '';
+    const ich = me.kind.id;
+    const list = [me.kinder.find((c) => c.id === ich), ...me.kinder.filter((c) => c.id !== ich)].filter(Boolean);
+    for (const c of list) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'kat-choice';
+      b.setAttribute('role', 'checkbox');
+      const on = work.mitglieder.includes(c.id);
+      b.setAttribute('aria-checked', String(on));
+      if (c.id === ich) {
+        b.setAttribute('aria-disabled', 'true');
+        b.title = 'Du gehörst immer dazu';
+      }
+      const sw = document.createElement('span');
+      sw.className = 'sw';
+      sw.setAttribute('aria-hidden', 'true');
+      b.append(sw, c.id === ich ? `${c.name} (du)` : c.name);
+      b.addEventListener('click', () => {
+        if (c.id === ich) return;
+        work.mitglieder = on ? work.mitglieder.filter((x) => x !== c.id) : [...work.mitglieder, c.id];
+        renderGruppe();
+        touch();
+        const again = [...box.querySelectorAll('.kat-choice')][list.indexOf(c)];
+        if (again) again.focus();
+      });
+      box.append(b);
+    }
   }
 
   /* ---------- Formular für ein Ereignis ---------- */
@@ -425,6 +481,7 @@
     if (!serverMode) return;
     try {
       const t = await fetch('api/aufgabe', { cache: 'no-store' });
+      if (t.status === 401) return showGate();
       if (t.ok) {
         const neu = await t.json();
         const changed = neu.gesperrt !== task.gesperrt || neu.thema !== task.thema || neu.auftrag !== task.auftrag;
@@ -434,8 +491,9 @@
         else if (katsChanged) renderKatChoices();
         if (changed || katsChanged) renderPreview();
       }
-      if (work.code) {
-        const r = await fetch(`api/abgaben/code/${encodeURIComponent(work.code)}/stand`, { cache: 'no-store' });
+      if (kid() ? work.id : work.code) {
+        const r = await fetch(kid() ? `api/eigene/${encodeURIComponent(work.id)}/stand`
+          : `api/abgaben/code/${encodeURIComponent(work.code)}/stand`, { cache: 'no-store' });
         if (r.status === 404 && work.id && !work.geloescht) markDeleted();
         if (r.ok) {
           const d = await r.json();
@@ -478,7 +536,7 @@
     st.textContent = text;
     st.dataset.tone = tone;
     st.hidden = !text;
-    $('code-box').hidden = !work.code || work.geloescht;
+    $('code-box').hidden = !work.code || work.geloescht || kid();
     $('code-value').textContent = work.code;
     $('submitted-msg').hidden = !(serverMode && work.status === 'abgegeben' && !dirty());
     $('btn-draft').hidden = !serverMode;
@@ -491,7 +549,8 @@
     for (const id of ['btn-draft', 'btn-submit', 'btn-file']) $(id).disabled = !n || busy || (zu && id !== 'btn-file') || (work.geloescht && id !== 'btn-file');
     $('btn-save-new').disabled = !n || busy || zu;
     $('btn-submit').textContent = work.status === 'abgegeben' ? 'Erneut abgeben' : 'Fertig – abgeben';
-    $('resume').hidden = !serverMode;
+    $('resume').hidden = !serverMode || kid();
+    $('eigene').hidden = !serverMode || !kid();
     $('btn-new').hidden = !n && !work.code;
   }
 
@@ -519,9 +578,14 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: work.id, code: work.code, thema: work.thema, titel: work.titel, von: work.von, status, eintraege: payloadEntries(),
+          ...(kid() ? { mitglieder: work.mitglieder } : {}),
         }),
       });
       const d = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        showGate();
+        return false;
+      }
       if (res.status === 410) {
         markDeleted();
         return false;
@@ -536,12 +600,15 @@
       setOnline(true);
       const first = !work.code;
       Object.assign(work, { id: d.id, code: d.code, thema: d.thema, status: d.status, saved: d.aktualisiert, savedRev: rev });
+      if (kid() && Array.isArray(d.mitglieder)) work.mitglieder = d.mitglieder;
       saveLocal();
       if (!silent) {
         toast(status === 'abgegeben'
           ? 'Abgegeben! Eure Lehrkraft kann den Zeitstrahl jetzt zeigen.'
+          : first && kid() ? 'Gespeichert. Ihr findet ihn unten bei „Eure Zeitstrahlen“, auch auf einem anderen iPad.'
           : first ? `Gespeichert. Euer Code ist ${d.code}. Bitte aufschreiben!` : 'Zwischengespeichert.');
       }
+      if (kid() && first) loadEigene();
       return true;
     } catch (err) {
       if (err instanceof TypeError) setOnline(false);
@@ -655,7 +722,8 @@
       })
       .filter((e) => e.datum && e.titel);
     const keepNames = work.von;
-    work = Object.assign(emptyWork(), { thema: s.thema || '', titel: s.thema || s.name, von: keepNames, entries });
+    const keepGroup = work.mitglieder;
+    work = Object.assign(emptyWork(), { thema: s.thema || '', titel: s.thema || s.name, von: keepNames, mitglieder: keepGroup, entries });
     work.rev = 1;
     saveLocal();
     $('code-input').value = '';
@@ -688,14 +756,7 @@
       const res = await fetch('api/abgaben/code/' + encodeURIComponent(code), { cache: 'no-store' });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(d.fehler || 'Laden hat nicht geklappt.');
-      work = Object.assign(emptyWork(), {
-        id: d.id, code: d.code, thema: d.thema || '', titel: d.titel || '', von: d.von || '', status: d.status || 'entwurf', saved: d.aktualisiert,
-        rueckmeldung: d.rueckmeldung || '',
-        entries: (d.eintraege || []).map((e) => ({
-          datum: e.datum, titel: e.titel, kategorie: e.kategorie || '', beschreibung: e.beschreibung || '', bild: e.bild || '', quelle: e.bildquelle || '',
-        })),
-      });
-      saveLocal();
+      takeOver(d);
       $('code-input').value = '';
       msg.textContent = '';
       renderAll();
@@ -703,6 +764,124 @@
     } catch (err) {
       msg.textContent = err instanceof TypeError ? 'Keine Verbindung zum Laptop der Lehrkraft.' : err.message;
       msg.dataset.tone = 'warn';
+    }
+  }
+
+  // Einen gespeicherten Zeitstrahl vom Server übernehmen
+  function takeOver(d) {
+    work = Object.assign(emptyWork(), {
+      id: d.id, code: d.code, thema: d.thema || '', titel: d.titel || '', von: d.von || '', status: d.status || 'entwurf', saved: d.aktualisiert,
+      mitglieder: Array.isArray(d.mitglieder) ? d.mitglieder : [],
+      rueckmeldung: d.rueckmeldung || '',
+      entries: (d.eintraege || []).map((e) => ({
+        datum: e.datum, titel: e.titel, kategorie: e.kategorie || '', beschreibung: e.beschreibung || '', bild: e.bild || '', quelle: e.bildquelle || '',
+      })),
+    });
+    saveLocal();
+  }
+
+  /* ---------- Eure Zeitstrahlen (angemeldet, ohne Code) ---------- */
+
+  let eigene = [];
+  async function loadEigene() {
+    try {
+      const res = await fetch('api/eigene', { cache: 'no-store' });
+      if (res.status === 401) return showGate();
+      if (!res.ok) return;
+      eigene = (await res.json()).abgaben || [];
+      renderEigene();
+    } catch (e) { /* keine Verbindung: die Liste bleibt */ }
+  }
+
+  let eigeneArmed = '';
+  let eigeneTimer = 0;
+  function renderEigene() {
+    const ul = $('eigene-list');
+    ul.textContent = '';
+    $('eigene-empty').hidden = eigene.length > 0;
+    ul.hidden = !eigene.length;
+    for (const a of eigene) {
+      const li = document.createElement('li');
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'eigene-item';
+      const cur = a.id === work.id;
+      if (cur) b.setAttribute('aria-current', 'true');
+      const name = document.createElement('span');
+      name.className = 'eigene-name';
+      name.textContent = a.titel || a.thema;
+      const meta = document.createElement('span');
+      meta.className = 'eigene-meta';
+      meta.textContent = cur ? 'gerade offen'
+        : eigeneArmed === a.id ? 'Der Zeitstrahl hier wird ersetzt. Noch einmal tippen.'
+        : `${a.von} · ${a.anzahl} ${a.anzahl === 1 ? 'Ereignis' : 'Ereignisse'} · ${a.status === 'abgegeben' ? 'abgegeben' : 'in Arbeit'}`;
+      b.append(name, meta);
+      b.addEventListener('click', () => openEigene(a));
+      li.append(b);
+      ul.append(li);
+    }
+  }
+
+  async function openEigene(a) {
+    if (a.id === work.id) return;
+    // Ungespeichertes nicht still überschreiben
+    if (work.entries.length && (dirty() || !work.id) && eigeneArmed !== a.id) {
+      eigeneArmed = a.id;
+      clearTimeout(eigeneTimer);
+      eigeneTimer = setTimeout(() => { eigeneArmed = ''; renderEigene(); }, 6000);
+      renderEigene();
+      return;
+    }
+    eigeneArmed = '';
+    const msg = $('eigene-msg');
+    try {
+      const res = await fetch('api/eigene/' + encodeURIComponent(a.id), { cache: 'no-store' });
+      if (res.status === 401) return showGate();
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.fehler || 'Laden hat nicht geklappt.');
+      takeOver(d);
+      msg.textContent = '';
+      renderAll();
+      renderEigene();
+      scheduleAutosave();
+      toast(`„${d.titel || d.thema}“ geladen. Viel Erfolg beim Weiterarbeiten!`);
+    } catch (err) {
+      msg.textContent = err instanceof TypeError ? 'Keine Verbindung zum Laptop der Lehrkraft.' : err.message;
+      msg.dataset.tone = 'warn';
+    }
+  }
+
+  /* ---------- Angemeldet über die Schulapp-Zentrale ---------- */
+
+  // Wer ist dieses Gerät? Ohne Zentrale (oder ohne Server) bleibt me null.
+  async function detectMe() {
+    if (!/^https?:$/.test(location.protocol)) return;
+    try {
+      const res = await fetch('api/ich', { cache: 'no-store' });
+      if (res.ok) me = await res.json();
+    } catch (e) { /* kein Server */ }
+    if (me && !me.zentrale) me = null;
+  }
+
+  // Ohne Anmeldung (oder nach „Alle abmelden“) geht es nur über die Startseite der Zentrale
+  function showGate() {
+    clearTimeout(autoTimer);
+    clearInterval(pollTimer);
+    serverMode = false;
+    document.querySelector('.shell').classList.add('z-locked');
+    $('z-gate').hidden = false;
+  }
+
+  function renderWho() {
+    const el = $('z-who');
+    el.hidden = !(me && me.angemeldet);
+    if (el.hidden) return;
+    el.textContent = me.kind ? `Angemeldet: ${me.kind.name} · Klasse ${me.klasse.name}` : `Klasse ${me.klasse.name}`;
+    if (kid()) {
+      $('f-von').hidden = true;
+      $('f-gruppe').hidden = false;
+      $('f-von-label').removeAttribute('for');
+      $('f-von-label').firstChild.textContent = 'Eure Gruppe ';
     }
   }
 
@@ -724,8 +903,10 @@
     b.textContent = 'Neuen Zeitstrahl beginnen';
     b.classList.remove('armed');
     const keepNames = work.von; // meist dieselbe Gruppe
+    const keepGroup = work.mitglieder;
     work = emptyWork();
     work.von = keepNames;
+    work.mitglieder = keepGroup;
     saveLocal();
     renderAll();
     toast('Neuer Zeitstrahl begonnen.');
@@ -737,6 +918,7 @@
     renderHead();
     renderFeedback();
     renderList();
+    if (kid()) renderEigene();
   }
 
   /* ---------- Start ---------- */
@@ -813,15 +995,24 @@
   new ResizeObserver(() => renderPreview()).observe($('preview'));
   if (document.fonts) document.fonts.ready.then(renderPreview);
 
-  loadLocal();
-  // Ohne Server kann das Thema über die Adresse kommen: beitrag.html?thema=Reformation
-  const fromUrl = new URLSearchParams(location.search).get('thema');
-  if (fromUrl && !work.thema) work.thema = fromUrl.slice(0, 140);
-  renderAll();
-  detectServer().then((on) => {
+  detectMe().then(() => {
+    if (me && !me.angemeldet) {
+      showGate();
+      return false;
+    }
+    renderWho();
+    loadLocal();
+    // Ohne Server kann das Thema über die Adresse kommen: beitrag.html?thema=Reformation
+    const fromUrl = new URLSearchParams(location.search).get('thema');
+    if (fromUrl && !work.thema) work.thema = fromUrl.slice(0, 140);
+    renderAll();
+    return detectServer();
+  }).then((on) => {
+    if (me && !me.angemeldet) return;
     serverMode = on;
     if (on) {
-      $('f-von-note').textContent = 'Pflichtfeld. Nur Vornamen angeben.';
+      $('f-von-note').textContent = kid() ? 'Tippt alle an, die mitmachen.' : 'Pflichtfeld. Nur Vornamen angeben.';
+      if (kid()) loadEigene();
       $('step-2').textContent = 'Zwischendurch speichern';
       $('step-3').textContent = 'Fertig? Abgeben';
     } else {

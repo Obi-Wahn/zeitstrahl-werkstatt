@@ -38,7 +38,7 @@ async function test(name, fn) {
 function workdir() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zeitstrahl-test-'));
   fs.mkdirSync(path.join(dir, 'js'));
-  for (const f of ['server.js', 'index.html', 'beitrag.html', 'anmelden.html', 'js/gemeinsam.js']) {
+  for (const f of ['server.js', 'index.html', 'beitrag.html', 'anmelden.html', 'zentrale.html', 'js/gemeinsam.js']) {
     fs.copyFileSync(path.join(REPO, f), path.join(dir, f));
   }
   const salt = crypto.randomBytes(16).toString('hex');
@@ -57,9 +57,11 @@ function freePort() {
   });
 }
 
-async function start(dir) {
+async function start(dir, env = {}) {
   const port = await freePort();
-  const proc = spawn(process.execPath, ['server.js', String(port), '--kein-browser'], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+  const proc = spawn(process.execPath, ['server.js', String(port), '--kein-browser'], {
+    cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ZEITSTRAHL_ZENTRALE_SCHLUESSEL: '', ...env },
+  });
   let out = '';
   proc.stdout.on('data', (c) => { out += c; });
   proc.stderr.on('data', (c) => { out += c; });
@@ -79,9 +81,10 @@ async function start(dir) {
 }
 
 // Anfrage an den Server. host „localhost“ = Laptop der Lehrkraft, sonst ein iPad.
-function request(port, method, url, { body, host = 'schule', lehrkraft = false, cookie, form } = {}) {
+function request(port, method, url, { body, host = 'schule', lehrkraft = false, cookie, form, klasse } = {}) {
   return new Promise((resolve, reject) => {
     const headers = { Host: `${host}:${port}` };
+    if (klasse !== undefined) headers['X-Klasse'] = klasse;
     if (lehrkraft) headers['X-Zeitstrahl'] = 'lehrkraft';
     if (cookie) headers.Cookie = cookie;
     let data;
@@ -498,6 +501,205 @@ const dateienIn = (ordner) => (fs.existsSync(ordner) ? fs.readdirSync(ordner) : 
       assert.deepEqual((await c.schueler('GET', '/api/freigabe')).json, { leer: true });
     });
 
+    await s.stop();
+  }
+
+
+  // Szenario: mit der Schulapp-Zentrale. Klassen in eigenen Ordnern, Zeitstrahlen je Lehrkraft,
+  // Kinder angemeldet, Gruppen aus der Namensliste.
+  {
+    const GEHEIM = crypto.randomBytes(32).toString('hex');
+    const dir = workdir();
+    // Bisherige Daten von vor der Zentrale: ein Zeitstrahl der Lehrkraft und ein Thema
+    const alt = path.join(dir, 'daten', 'zeitstrahlen');
+    fs.mkdirSync(alt, { recursive: true });
+    fs.writeFileSync(path.join(alt, 'reformation.json'), JSON.stringify({
+      typ: 'zeitstrahl-sicherung', version: 1, timelines: [{ id: 'alt1', name: 'Reformation', source: '1517; Thesen', images: {} }],
+    }));
+    fs.writeFileSync(path.join(dir, 'daten', 'aufgabe.json'), JSON.stringify({ thema: 'Altes Thema' }));
+    const s = await start(dir, { ZEITSTRAHL_ZENTRALE_SCHLUESSEL: GEHEIM });
+    const c = client(s.port);
+
+    const b64 = (x) => Buffer.from(x).toString('base64url');
+    const schluessel = (inhalt, geheim = GEHEIM) => {
+      const teil = b64(JSON.stringify({
+        v: 1, app: 'zeitstrahl-werkstatt', id: '', name: '', klassen: [],
+        exp: Math.floor(Date.now() / 1000) + 60, n: crypto.randomBytes(9).toString('base64url'), ...inhalt,
+      }));
+      return `${teil}.${crypto.createHmac('sha256', geheim).update(teil).digest('base64url')}`;
+    };
+    const anmelden = async (inhalt) => {
+      const r = await request(s.port, 'POST', '/api/zentrale/anmelden', { body: { key: schluessel(inhalt) } });
+      assert.equal(r.status, 200, r.text);
+      return { weiter: r.json.weiter, cookie: r.headers['set-cookie'][0].split(';')[0] };
+    };
+    const K5A = { id: 'k5a', name: '5a' };
+    const K6B = { id: 'k6b', name: '6b' };
+    const kinder = [{ id: 'mia', name: 'Mia' }, { id: 'ben', name: 'Ben' }, { id: 'ida', name: 'Ida' }];
+    const als = (cookie, klasse) => (method, url, body) => request(s.port, method, url, { body, cookie, lehrkraft: true, klasse });
+    const kind = (cookie) => (method, url, body) => request(s.port, method, url, { body, cookie });
+
+    await test('Zentrale: /api/info meldet die Anmeldung per Schlüssel', async () => {
+      assert.deepEqual((await c.schueler('GET', '/api/info')).json, { app: 'zeitstrahl-werkstatt', zentrale: 1, zentraleAktiv: true });
+    });
+
+    await test('Zentrale: falsche, abgelaufene und schon benutzte Schlüssel gelten nicht', async () => {
+      const post = (key) => request(s.port, 'POST', '/api/zentrale/anmelden', { body: { key } });
+      assert.equal((await post(schluessel({ rolle: 'lehrkraft', id: 'x' }, 'f'.repeat(64)))).status, 410);
+      assert.equal((await post(schluessel({ rolle: 'lehrkraft', id: 'x', exp: Math.floor(Date.now() / 1000) - 5 }))).status, 410);
+      assert.equal((await post(schluessel({ rolle: 'lehrkraft', id: 'x', app: 'netzwerkstatt' }))).status, 410);
+      assert.equal((await post(schluessel({ rolle: 'lehrkraft', id: '../x' }))).status, 410);
+      const k = schluessel({ rolle: 'lehrkraft', id: 'x' });
+      assert.equal((await post(k)).status, 200);
+      assert.equal((await post(k)).status, 410);
+    });
+
+    await test('Zentrale: ohne Anmeldung kommt die Schülerseite an nichts heran', async () => {
+      assert.deepEqual((await c.schueler('GET', '/api/ich')).json, { zentrale: true, angemeldet: false });
+      assert.equal((await c.schueler('GET', '/api/aufgabe')).status, 401);
+      assert.equal((await c.schueler('POST', '/api/abgaben', abgabe('Lena', 'Luther', [ereignis('Thesen')]))).status, 401);
+      assert.equal((await c.schueler('GET', '/api/freigabe')).status, 401);
+    });
+
+    await test('Admin: bisherige Zeitstrahlen landen einmal im eigenen Konto, bisherige Daten bleiben sichtbar', async () => {
+      const { weiter, cookie } = await anmelden({ rolle: 'admin', id: 'wagner', name: 'Herr Wagner', klassen: [K5A, K6B] });
+      assert.equal(weiter, '/lehrkraft');
+      s.admin = cookie;
+      const z = (await als(cookie)('GET', '/api/verbindung')).json.zentrale;
+      assert.deepEqual(z, { konto: 'wagner', name: 'Herr Wagner', admin: true, klassen: [K5A, K6B] });
+      const t = (await als(cookie)('GET', '/api/sicherung')).json;
+      assert.deepEqual(t.timelines.map((x) => x.name), ['Reformation']);
+      assert.ok(fs.existsSync(path.join(dir, 'daten', 'lehrkraefte', 'wagner', 'zeitstrahlen', 'reformation.json')));
+      assert.ok(fs.existsSync(path.join(alt, 'reformation.json')), 'Original bleibt liegen');
+      assert.equal((await als(cookie, '')('GET', '/api/aufgabe')).json.thema, 'Altes Thema');
+      assert.equal((await als(cookie, 'k5a')('GET', '/api/aufgabe')).json.thema, '');
+      // Die Lehrkraft-Ansicht kommt ohne Passwort
+      const page = await request(s.port, 'GET', '/lehrkraft', { cookie });
+      assert.equal(page.status, 200);
+      assert.match(page.text, /tl-select/);
+    });
+
+    await test('Lehrkraft: eigene Zeitstrahlen, nur die eigenen Klassen, keine bisherigen Daten', async () => {
+      const { cookie } = await anmelden({ rolle: 'lehrkraft', id: 'mueller', name: 'Frau Müller', klassen: [K5A] });
+      s.mueller = cookie;
+      assert.deepEqual((await als(cookie)('GET', '/api/sicherung')).json.leer, true);
+      assert.equal((await als(cookie, '')('PUT', '/api/aufgabe', { thema: 'X' })).status, 409);
+      assert.equal((await als(cookie, 'k6b')('PUT', '/api/aufgabe', { thema: 'X' })).status, 409);
+      assert.equal((await als(cookie, 'k6b')('GET', '/api/abgaben')).json.keineKlasse, true);
+      const r = await als(cookie, 'k5a')('PUT', '/api/aufgabe', { thema: 'Reformation', kategorien: ['Politik', 'Religion'] });
+      assert.equal(r.status, 200);
+      await als(cookie)('PUT', '/api/sicherung', { timelines: [{ id: 'm1', name: 'Luthers Weg', source: '1517; Thesen\n1521; Worms' }] });
+      const f = await als(cookie, 'k5a')('PUT', '/api/aufgabe', { freigabe: 'm1' });
+      assert.equal(f.json.freigabeEigen, true);
+      assert.equal(f.json.freigabeVon, undefined);
+      // Der Admin sieht die Freigabe als die einer anderen Lehrkraft, seine Zeitstrahlen bleiben getrennt
+      assert.equal((await als(s.admin, 'k5a')('GET', '/api/aufgabe')).json.freigabeEigen, false);
+      assert.deepEqual((await als(s.admin)('GET', '/api/sicherung')).json.timelines.map((x) => x.name), ['Reformation']);
+      assert.ok(fs.existsSync(path.join(dir, 'daten', 'lehrkraefte', 'mueller', 'zeitstrahlen', 'luthers-weg.json')));
+      assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'daten', 'klassen', 'k5a', 'klasse.json'), 'utf8')).name, '5a');
+    });
+
+    await test('Kind: angemeldet, Thema und Freigabe der eigenen Klasse', async () => {
+      const { weiter, cookie } = await anmelden({ rolle: 'kind', id: 'mia', name: 'Mia', klassen: [K5A], kinder });
+      assert.equal(weiter, '/beitrag.html');
+      s.mia = kind(cookie);
+      const ich = (await s.mia('GET', '/api/ich')).json;
+      assert.deepEqual(ich, { zentrale: true, angemeldet: true, rolle: 'kind', klasse: K5A, kind: { id: 'mia', name: 'Mia' }, kinder });
+      const t = (await s.mia('GET', '/api/aufgabe')).json;
+      assert.equal(t.thema, 'Reformation');
+      assert.equal(t.freigabeVon, undefined);
+      assert.equal((await s.mia('GET', '/api/freigabe')).json.name, 'Luthers Weg');
+    });
+
+    await test('Kind: Gruppe aus der Namensliste, das Kind gehört immer dazu', async () => {
+      const r = await s.mia('POST', '/api/abgaben', abgabe('egal', 'Luther', [ereignis('Thesen')], { mitglieder: ['ben', 'fremd'] }));
+      assert.equal(r.status, 200, r.text);
+      assert.equal(r.json.von, 'Mia und Ben');
+      assert.deepEqual(r.json.mitglieder, ['mia', 'ben']);
+      assert.equal(r.json.thema, 'Reformation');
+      s.mias = r.json;
+      assert.equal(dateienIn(path.join(dir, 'daten', 'klassen', 'k5a', 'abgaben')).length, 1);
+      assert.equal(dateienIn(abgabenOrdner(dir)).length, 0, 'nichts bei den bisherigen Daten');
+    });
+
+    await test('Kind: Mitglieder öffnen und speichern ohne Code, andere nicht', async () => {
+      const ben = kind((await anmelden({ rolle: 'kind', id: 'ben', name: 'Ben', klassen: [K5A], kinder })).cookie);
+      const liste = (await ben('GET', '/api/eigene')).json.abgaben;
+      assert.deepEqual(liste.map((a) => a.id), [s.mias.id]);
+      assert.equal(liste[0].code, undefined);
+      const voll = (await ben('GET', `/api/eigene/${s.mias.id}`)).json;
+      assert.equal(voll.eintraege.length, 1);
+      const r = await ben('POST', '/api/abgaben', abgabe('', 'Luther', [ereignis('Thesen'), ereignis('Worms', '1521')], { id: s.mias.id, mitglieder: ['mia', 'ben', 'ida'] }));
+      assert.equal(r.status, 200, r.text);
+      assert.equal(r.json.von, 'Mia, Ben und Ida');
+      assert.equal((await ben('GET', `/api/eigene/${s.mias.id}/stand`)).json.status, 'entwurf');
+      const ida = kind((await anmelden({ rolle: 'kind', id: 'ida', name: 'Ida', klassen: [K5A], kinder })).cookie);
+      assert.equal((await ida('GET', '/api/eigene')).json.abgaben.length, 1, 'Ida ist jetzt dabei');
+      const tom = kind((await anmelden({ rolle: 'kind', id: 'tom', name: 'Tom', klassen: [K5A], kinder })).cookie);
+      assert.equal((await tom('GET', '/api/eigene')).json.abgaben.length, 0);
+      assert.equal((await tom('GET', `/api/eigene/${s.mias.id}`)).status, 404);
+      assert.equal((await tom('POST', '/api/abgaben', abgabe('', 'Weg', [ereignis('Weg')], { id: s.mias.id }))).status, 403);
+    });
+
+    await test('Klasse ohne Kinderliste: Code wie bisher, aber nur in der eigenen Klasse', async () => {
+      const k6 = kind((await anmelden({ rolle: 'klasse', klassen: [K6B] })).cookie);
+      const ich = (await k6('GET', '/api/ich')).json;
+      assert.equal(ich.rolle, 'klasse');
+      assert.deepEqual(ich.kinder, []);
+      assert.equal((await k6('GET', '/api/aufgabe')).json.thema, '');
+      assert.equal((await k6('GET', '/api/freigabe')).json.leer, true);
+      assert.equal((await k6('GET', `/api/abgaben/code/${s.mias.code}`)).status, 404);
+      const r = await k6('POST', '/api/abgaben', abgabe('Lena und Tom', 'Weimar', [ereignis('Republik', '1918')]));
+      assert.equal(r.status, 200);
+      assert.equal((await k6('GET', `/api/abgaben/code/${r.json.code}`)).json.von, 'Lena und Tom');
+      assert.equal((await k6('GET', '/api/eigene')).status, 403);
+      s.k6 = k6;
+    });
+
+    await test('Lehrkraft sieht die Zeitstrahlen ihrer Klasse und schreibt eine Rückmeldung', async () => {
+      const list = (await als(s.mueller, 'k5a')('GET', '/api/abgaben')).json.abgaben;
+      assert.deepEqual(list.map((a) => a.von), ['Mia, Ben und Ida']);
+      assert.equal((await als(s.mueller, 'k5a')('PUT', `/api/abgaben/${s.mias.id}/rueckmeldung`, { rueckmeldung: 'Gut!' })).status, 200);
+      assert.equal((await s.mia('GET', `/api/eigene/${s.mias.id}/stand`)).json.rueckmeldung, 'Gut!');
+      // in der Klasse 6b sieht sie nichts (keine Klasse von ihr), der Admin sieht 6b
+      assert.equal((await als(s.mueller, 'k6b')('GET', `/api/abgaben/${s.mias.id}`)).status, 409);
+      assert.equal((await als(s.admin, 'k6b')('GET', '/api/abgaben')).json.abgaben.length, 1);
+    });
+
+    await test('Alle abmelden: die Kinder der Klasse müssen neu über die Zentrale kommen', async () => {
+      const post = (key) => request(s.port, 'POST', '/api/zentrale/abmelden', { body: { key } });
+      assert.equal((await post(schluessel({ rolle: 'kind', klassen: [K5A] }))).status, 403);
+      const r = await post(schluessel({ rolle: 'abmelden', klassen: [K5A] }));
+      assert.equal(r.json.abgemeldet, 4);
+      assert.equal((await s.mia('GET', '/api/ich')).json.angemeldet, false);
+      assert.equal((await s.mia('GET', '/api/aufgabe')).status, 401);
+      assert.equal((await s.k6('GET', '/api/ich')).json.angemeldet, true, '6b bleibt angemeldet');
+    });
+
+    await test('Notzugang: am Laptop alle Klassen und die bisherigen Daten, mit den bisherigen Zeitstrahlen', async () => {
+      const z = (await c.laptop('GET', '/api/verbindung')).json.zentrale;
+      assert.deepEqual(z, { konto: '', name: '', admin: true, klassen: [K5A, K6B] });
+      assert.equal((await request(s.port, 'GET', '/api/abgaben', { host: 'localhost', lehrkraft: true, klasse: 'k5a' })).json.abgaben.length, 1);
+      assert.deepEqual((await c.laptop('GET', '/api/sicherung')).json.timelines.map((x) => x.id), ['alt1']);
+      const page = await request(s.port, 'GET', '/lehrkraft');
+      assert.match(page.text, /Notzugang/);
+    });
+
+    await s.stop();
+  }
+
+  // Ohne Geheimnis (oder mit zu kurzem) bleibt alles wie bisher
+  {
+    const dir = workdir();
+    const s = await start(dir, { ZEITSTRAHL_ZENTRALE_SCHLUESSEL: 'zu-kurz' });
+    const c = client(s.port);
+    await test('Ohne Zentrale: /api/info meldet sie nicht aktiv, Schlüssel gelten nicht', async () => {
+      assert.equal((await c.schueler('GET', '/api/info')).json.zentraleAktiv, false);
+      assert.deepEqual((await c.schueler('GET', '/api/ich')).json, { zentrale: false, angemeldet: false });
+      assert.equal((await c.schueler('POST', '/api/zentrale/anmelden', { key: 'a.b' })).status, 410);
+      assert.equal((await c.laptop('GET', '/api/verbindung')).json.zentrale, null);
+      assert.equal((await c.schueler('GET', '/api/aufgabe')).status, 200);
+    });
     await s.stop();
   }
 

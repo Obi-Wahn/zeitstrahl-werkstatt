@@ -25,6 +25,10 @@
  * Lehrkraft auch von einem anderen Gerät im Netz in die Lehrkraft-Ansicht, z. B. vom
  * Lehrer-PC am Beamer oder wenn der Server ohne Bildschirm läuft. Gespeichert wird
  * nur ein Hash in einstellungen.txt.
+ * Mit der Schulapp-Zentrale (Umgebungsvariable ZEITSTRAHL_ZENTRALE_SCHLUESSEL) kommen
+ * Lehrkräfte und Kinder mit einem Einmal-Schlüssel angemeldet an. Dann hat jede Klasse
+ * einen eigenen Ordner (daten/klassen) und jede Lehrkraft eigene Zeitstrahlen
+ * (daten/lehrkraefte). Siehe „Anmeldung über die Schulapp-Zentrale“ weiter unten.
  * Nichts verlässt diesen Laptop. Es werden keine Zusatzpakete benötigt.
  */
 'use strict';
@@ -49,6 +53,19 @@ const ORDER_FILE = '_reihenfolge.json';    // Reihenfolge und zuletzt gezeigter 
 const BACKUP_DAYS = path.join(DATA, 'sicherungen');
 const KEEP_DAYS = 14;                    // so viele Tagessicherungen bleiben liegen
 const SETTINGS_FILE = path.join(ROOT, 'einstellungen.txt'); // Port und Passwort-Hash
+
+// Mit der Schulapp-Zentrale: Sie startet die Werkstatt mit einem eigenen Geheimnis. Dann
+// kommen Lehrkräfte und Kinder mit einem Einmal-Schlüssel angemeldet an, jede Klasse hat
+// einen eigenen Ordner (daten/klassen/<Klasse>) und jede Lehrkraft eigene Zeitstrahlen
+// (daten/lehrkraefte/<Konto>). Ohne Geheimnis bleibt alles wie bisher.
+const Z_SECRET = process.env.ZEITSTRAHL_ZENTRALE_SCHLUESSEL || '';
+const ZENTRALE = Z_SECRET.length >= 32;
+const KLASSEN_DIR = path.join(DATA, 'klassen');
+const KONTEN_DIR = path.join(DATA, 'lehrkraefte');
+const KONTEN_BACKUPS = path.join(BACKUP_DAYS, 'lehrkraefte');
+const TAKEN_OVER = path.join(KONTEN_DIR, '_bisherige-uebernommen.txt');
+const SAFE_ID = /^[A-Za-z0-9_-]{1,40}$/;   // Kennungen aus der Zentrale, auch als Ordnername
+const STUDENT_COOKIE = 'zeitstrahl-schueler';
 
 const args = process.argv.slice(2);
 const OPEN_BROWSER = !args.includes('--kein-browser');
@@ -182,8 +199,15 @@ function isLocal(req) {
   return fromHere && (host === 'localhost' || host === '127.0.0.1' || host === '::1');
 }
 
-// Lehrkraft = am Laptop selbst oder an einem anderen Gerät mit Passwort angemeldet
-const isTeacher = (req) => isLocal(req) || hasSession(req);
+// Lehrkraft = am Laptop selbst oder an einem anderen Gerät angemeldet (Passwort oder Zentrale).
+// konto: Konto aus der Zentrale, leer = Passwort oder Laptop (mit Zentrale der Notzugang des Admins).
+function whoTeaches(req) {
+  const s = hasSession(req);
+  if (s && s.z) return { konto: s.z.id, name: s.z.name, admin: s.z.rolle === 'admin', klassen: s.z.klassen };
+  if (s || isLocal(req)) return { konto: '', name: '', admin: true, klassen: null };
+  return null;
+}
+const isTeacher = (req) => !!whoTeaches(req);
 
 // Schutz vor fremden Webseiten, die im Browser der Lehrkraft Anfragen auslösen könnten:
 // Der eigene Kopf erzwingt beim Browser eine Rückfrage, die dieser Server nie erlaubt.
@@ -192,9 +216,12 @@ const localApi = (req) => isLocal(req) && req.headers['x-zeitstrahl'] === 'lehrk
 
 /* ---------- Zugang von anderen Geräten (Lehrer-PC) ---------- */
 
-// Angemeldete Geräte: Schlüssel im Cookie → Zeitpunkt der Anmeldung. Nach einem
-// Neustart des Servers oder einem neuen Passwort melden sich alle Geräte neu an.
+// Angemeldete Geräte: Schlüssel im Cookie → { since, z }. z ist das Konto aus der Zentrale,
+// null nach einer Anmeldung mit Passwort. Nach einem Neustart des Servers oder einem neuen
+// Passwort melden sich alle Geräte neu an.
 const sessions = new Map();
+// Angemeldete Schüler-Geräte (nur mit Zentrale): Schlüssel → { since, rolle, klasse, kind, kinder }
+const studentSessions = new Map();
 
 function cookieValue(req, name) {
   for (const part of (req.headers.cookie || '').split(';')) {
@@ -206,21 +233,25 @@ function cookieValue(req, name) {
 
 // Abgelaufene Anmeldungen entfernen, damit sie nicht mehr mitgezählt werden
 function dropExpiredSessions() {
-  for (const [token, since] of sessions) {
-    if (Date.now() - since > SESSION_HOURS * 3600000) sessions.delete(token);
+  for (const map of [sessions, studentSessions]) {
+    for (const [token, s] of map) {
+      if (Date.now() - s.since > SESSION_HOURS * 3600000) map.delete(token);
+    }
   }
 }
 
-function hasSession(req) {
-  const token = cookieValue(req, COOKIE);
-  const since = token && sessions.get(token);
-  if (!since) return false;
-  if (Date.now() - since > SESSION_HOURS * 3600000) {
-    sessions.delete(token);
-    return false;
+function sessionIn(map, req, name) {
+  const token = cookieValue(req, name);
+  const s = token && map.get(token);
+  if (!s) return null;
+  if (Date.now() - s.since > SESSION_HOURS * 3600000) {
+    map.delete(token);
+    return null;
   }
-  return true;
+  return s;
 }
+const hasSession = (req) => sessionIn(sessions, req, COOKIE);
+const studentSession = (req) => (ZENTRALE ? sessionIn(studentSessions, req, STUDENT_COOKIE) : null);
 
 // Zeile „passwort“ in einstellungen.txt: „scrypt:<salt>:<hash>“, oder „aus“, wenn
 // beim ersten Start bewusst kein Passwort gewählt wurde. Fehlt sie, fragt der Start.
@@ -257,6 +288,9 @@ function loginPage(res, hinweis) {
       : hinweis === 'gesperrt' ? 'Zu viele falsche Versuche. Bitte eine Minute warten.'
         : hinweis === 'abgemeldet' ? 'Abgemeldet.' : '';
   html = html.replace('<!--hinweis-->', text ? `<p class="login-msg" role="alert">${escHtml(text)}</p>` : '');
+  html = html.replace('<!--zentrale-->', ZENTRALE
+    ? '<p class="login-lead">Lehrkräfte öffnen die Werkstatt über die Schulapp-Zentrale. Das Passwort hier ist der Notzugang für den Admin.</p>'
+    : '');
   send(res, 200, html, TYPES['.html']);
 }
 
@@ -276,7 +310,7 @@ async function login(req, res) {
   }
   dropExpiredSessions();
   const token = crypto.randomBytes(32).toString('hex');
-  sessions.set(token, Date.now());
+  sessions.set(token, { since: Date.now(), z: null });
   console.log(`${time()}  Lehrkraft-Ansicht geöffnet von ${req.socket.remoteAddress}`);
   res.writeHead(303, {
     Location: '/lehrkraft',
@@ -382,7 +416,7 @@ async function serveStatic(req, res, pathname) {
   // Erst den Pfad auflösen, dann prüfen: „css/../server.js“ ist server.js
   const file = path.resolve(ROOT, rel);
   const parts = path.relative(ROOT, file).split(path.sep);
-  const allowed = (parts.length === 1 && (parts[0] === 'index.html' || parts[0] === 'beitrag.html'))
+  const allowed = (parts.length === 1 && ['index.html', 'beitrag.html', 'zentrale.html'].includes(parts[0]))
     || (parts.length >= 2 && PUBLIC_DIRS.has(parts[0]));
   if (!allowed || !file.startsWith(ROOT + path.sep) || !TYPES[path.extname(file)]) {
     return send(res, 404, 'Nicht gefunden');
@@ -459,23 +493,134 @@ const tooManySaves = limiter(RATE_LIMIT);
 const tooManyWrongCodes = limiter(CODE_TRIES);
 const tooManyWrongLogins = limiter(LOGIN_TRIES);
 
-/* ---------- Aufgabe: das Thema der Lehrkraft ---------- */
+/* ---------- Klassen und Lehrkräfte: wo was liegt ---------- */
 
-async function readTask() {
+// Eine Klasse: ihr Thema (aufgabe.json), die Zeitstrahlen der Gruppen (abgaben) und
+// gelöschte Abgaben (archiv). Ohne Zentrale gibt es genau eine, direkt in daten/.
+// Mit Zentrale liegt jede Klasse in daten/klassen/<Klasse>; daten/ selbst sind dann die
+// „bisherigen Daten“, die nur der Admin sieht.
+function makeKlasse(id, dir) {
+  return {
+    id, dir, name: '',
+    task: path.join(dir, 'aufgabe.json'),
+    abgaben: path.join(dir, 'abgaben'),
+    archiv: path.join(dir, 'archiv'),
+    index: new Map(), // Übersicht im Speicher, damit die Lehrkraft-Ansicht nicht ständig alle Bilder liest
+  };
+}
+const LEGACY = makeKlasse('', DATA);
+const klassen = new Map();
+
+// Die Klasse zu einer Kennung aus der Zentrale. Der Name kommt mit jedem Schlüssel und
+// steht in klasse.json, damit der Notzugang die Klassen auch ohne Zentrale benennen kann.
+function klasseCtx(id, name) {
+  if (!id) return LEGACY;
+  if (!SAFE_ID.test(id)) return null;
+  let k = klassen.get(id);
+  if (!k) {
+    k = makeKlasse(id, path.join(KLASSEN_DIR, id));
+    try { k.name = str(JSON.parse(fs.readFileSync(path.join(k.dir, 'klasse.json'), 'utf8')).name, 60); } catch (e) { /* neu */ }
+    removeTmp(k.abgaben);
+    loadIndex(k);
+    klassen.set(id, k);
+  }
+  const n = str(name, 60);
+  if (n && n !== k.name) {
+    k.name = n;
+    try {
+      fs.mkdirSync(k.dir, { recursive: true });
+      fs.writeFileSync(path.join(k.dir, 'klasse.json'), JSON.stringify({ id, name: n }));
+    } catch (e) { /* Name ist nur zum Anzeigen */ }
+  }
+  return k;
+}
+
+// Alle Klassen, die schon einmal da waren (für den Notzugang)
+function diskKlassen() {
+  let names = [];
+  try { names = fs.readdirSync(KLASSEN_DIR); } catch (e) { return []; }
+  return names.filter((id) => SAFE_ID.test(id)).map((id) => klasseCtx(id))
+    .map((k) => ({ id: k.id, name: k.name || k.id })).sort((a, b) => a.name.localeCompare(b.name, 'de'));
+}
+
+// Die eigenen Zeitstrahlen einer Lehrkraft, je Zeitstrahl eine Datei, dazu Tageskopien.
+// Ohne Zentrale (und beim Notzugang) die in daten/zeitstrahlen.
+const BOOT = Date.now().toString(36);
+function makeStore(id, dir, backups) {
+  return {
+    id, dir, backups,
+    deleted: path.join(dir, 'geloescht'),
+    files: new Map(), // id → { datei, hash }: welche Datei gehört zu welchem Zeitstrahl, wie sah sie zuletzt aus
+    // Stand der Zeitstrahlen. Er ändert sich mit jeder gespeicherten Änderung. Bearbeiten
+    // Laptop und Lehrer-PC gleichzeitig, schickt jedes Gerät den Stand mit, auf dem seine
+    // Änderung beruht. Passt er nicht mehr, lädt das Gerät erst den neuen Stand.
+    standNr: 0,
+    stand: `${BOOT}-0`,
+    lastOrder: null,
+    // Speichervorgänge nacheinander abarbeiten, damit sich zwei nicht in die Quere kommen
+    queue: Promise.resolve(),
+  };
+}
+const LEGACY_STORE = makeStore('', TIMELINES, BACKUP_DAYS);
+const stores = new Map();
+
+function storeCtx(konto) {
+  if (!konto) return LEGACY_STORE;
+  let s = stores.get(konto);
+  if (!s) {
+    s = makeStore(konto, path.join(KONTEN_DIR, konto, 'zeitstrahlen'), path.join(KONTEN_BACKUPS, konto));
+    removeTmp(s.dir);
+    loadTimelines(s);
+    stores.set(konto, s);
+  }
+  return s;
+}
+
+// Beim ersten Admin aus der Zentrale: die bisherigen Zeitstrahlen einmal in sein Konto kopieren.
+// Das Original in daten/zeitstrahlen bleibt liegen (Notzugang).
+function takeOverLegacy(konto) {
+  if (fs.existsSync(TAKEN_OVER)) return;
+  let names = [];
+  try { names = fs.readdirSync(TIMELINES).filter((f) => f.endsWith('.json')); } catch (e) { /* keine */ }
   try {
-    const d = JSON.parse(await fsp.readFile(TASK, 'utf8'));
-    return {
-      thema: str(d.thema, 140), auftrag: str(d.auftrag, 1000), kategorien: cleanKategorien(d.kategorien),
-      gesperrt: d.gesperrt === true, freigabe: str(d.freigabe, 100),
-    };
+    if (names.length) {
+      const target = path.join(KONTEN_DIR, konto, 'zeitstrahlen');
+      fs.mkdirSync(target, { recursive: true });
+      for (const f of names) {
+        if (!fs.existsSync(path.join(target, f))) fs.copyFileSync(path.join(TIMELINES, f), path.join(target, f));
+      }
+    }
+    fs.mkdirSync(KONTEN_DIR, { recursive: true });
+    fs.writeFileSync(TAKEN_OVER, `${konto}\n${new Date().toISOString()}\n`);
+    stores.delete(konto);
+    if (names.length) console.log(`${time()}  Bisherige Zeitstrahlen in das Admin-Konto kopiert (${names.filter((f) => f !== ORDER_FILE).length})`);
   } catch (e) {
-    return { thema: '', auftrag: '', kategorien: [], gesperrt: false, freigabe: '' };
+    console.error(`${time()}  Bisherige Zeitstrahlen ließen sich nicht kopieren: ${e.message}`);
   }
 }
 
-async function saveTask(req, res) {
+/* ---------- Aufgabe: das Thema der Lehrkraft ---------- */
+
+async function readTask(k) {
+  try {
+    const d = JSON.parse(await fsp.readFile(k.task, 'utf8'));
+    return {
+      thema: str(d.thema, 140), auftrag: str(d.auftrag, 1000), kategorien: cleanKategorien(d.kategorien),
+      gesperrt: d.gesperrt === true, freigabe: str(d.freigabe, 100), freigabeVon: str(d.freigabeVon, 40),
+    };
+  } catch (e) {
+    return { thema: '', auftrag: '', kategorien: [], gesperrt: false, freigabe: '', freigabeVon: '' };
+  }
+}
+
+// Was die Schülerseite sieht: ohne die Kennung der Lehrkraft
+const publicTask = ({ freigabeVon, ...t }) => t;
+// Was die Lehrkraft sieht: ob der freigegebene Zeitstrahl ihr eigener ist
+const teacherTask = (t, store) => ({ ...publicTask(t), freigabeEigen: !t.freigabe || t.freigabeVon === store.id });
+
+async function saveTask(req, res, k, store) {
   const d = await readJson(req, 64 * 1024);
-  const alt = await readTask();
+  const alt = await readTask(k);
   // Was nicht mitgeschickt wird, bleibt, wie es ist (z. B. nur das Schloss umlegen)
   const neu = (key, clean) => (d[key] === undefined ? alt[key] : clean(d[key]));
   const task = {
@@ -484,22 +629,25 @@ async function saveTask(req, res) {
     kategorien: neu('kategorien', cleanKategorien),
     gesperrt: neu('gesperrt', (v) => v === true),
     freigabe: neu('freigabe', (v) => str(v, 100)),
+    // Der freigegebene Zeitstrahl gehört der Lehrkraft, die ihn freigibt
+    freigabeVon: d.freigabe === undefined ? alt.freigabeVon : store.id,
     aktualisiert: new Date().toISOString(),
   };
   const nurSperre = d.thema === undefined && d.auftrag === undefined && d.kategorien === undefined;
-  await fsp.mkdir(DATA, { recursive: true });
-  await writeAtomic(TASK, JSON.stringify(task));
+  await fsp.mkdir(k.dir, { recursive: true });
+  await writeAtomic(k.task, JSON.stringify(task));
+  const wo = k.id ? ` (${k.name || k.id})` : '';
   if (d.freigabe !== undefined && task.freigabe !== alt.freigabe) {
-    const t = task.freigabe && files.has(task.freigabe) ? readTimelineFile(task.freigabe) : null;
-    console.log(`${time()}  ${t ? `Für die Schüler sichtbar: „${t.name}“` : 'Kein Zeitstrahl mehr für die Schüler sichtbar'}`);
+    const t = task.freigabe && store.files.has(task.freigabe) ? readTimelineFile(store, task.freigabe) : null;
+    console.log(`${time()}  ${t ? `Für die Schüler sichtbar: „${t.name}“` : 'Kein Zeitstrahl mehr für die Schüler sichtbar'}${wo}`);
   }
   if (d.gesperrt !== undefined && task.gesperrt !== alt.gesperrt && nurSperre) {
-    console.log(`${time()}  ${task.gesperrt ? 'Abgabe beendet' : 'Bearbeiten wieder erlaubt'}: „${task.thema || '(ohne Thema)'}“`);
+    console.log(`${time()}  ${task.gesperrt ? 'Abgabe beendet' : 'Bearbeiten wieder erlaubt'}: „${task.thema || '(ohne Thema)'}“${wo}`);
   } else if (!nurSperre) {
     console.log(`${time()}  Thema vorgegeben: „${task.thema || '(frei wählbar)'}“`
-      + (task.kategorien.length ? `, Kategorien: ${task.kategorien.join(', ')}` : ''));
+      + (task.kategorien.length ? `, Kategorien: ${task.kategorien.join(', ')}` : '') + wo);
   }
-  sendJson(res, 200, task);
+  sendJson(res, 200, teacherTask(task, store));
 }
 
 /* ---------- Schüler-Zeitstrahlen ---------- */
@@ -508,9 +656,6 @@ const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // ohne I, O, 0, 1: leich
 const ID_RX = /^[a-f0-9]{16}$/;
 const CODE_RX = /^[A-HJ-NP-Z2-9]{5}$/;
 const newCode = () => [...crypto.randomBytes(5)].map((b) => CODE_CHARS[b % CODE_CHARS.length]).join('');
-
-// Übersicht im Speicher, damit die Lehrkraft-Ansicht nicht ständig alle Bilder liest
-const index = new Map();
 
 // Lesbarer Dateiname, z. B. reformation-lena-und-tom-K7M2X.json
 const abgabeFile = (a) => `${slug(a.thema)}-${slug(a.von)}-${a.code}.json`;
@@ -523,6 +668,8 @@ function summary(a, datei) {
     thema: a.thema,
     titel: a.titel,
     von: a.von,
+    // Mit Namensliste der Klasse: wer zur Gruppe gehört (Kennungen der Kinder)
+    mitglieder: Array.isArray(a.mitglieder) ? a.mitglieder.filter((m) => typeof m === 'string') : [],
     status: a.status,
     rueckmeldung: str(a.rueckmeldung, 1000),
     anzahl: a.eintraege.length,
@@ -532,18 +679,18 @@ function summary(a, datei) {
   };
 }
 
-function loadIndex() {
-  let files = [];
+function loadIndex(k) {
+  let names = [];
   try {
-    files = fs.readdirSync(ABGABEN).filter((f) => f.endsWith('.json'));
+    names = fs.readdirSync(k.abgaben).filter((f) => f.endsWith('.json'));
   } catch (e) {
     return; // noch keine Abgaben
   }
-  for (const f of files) {
+  for (const f of names) {
     try {
-      const a = JSON.parse(fs.readFileSync(path.join(ABGABEN, f), 'utf8'));
+      const a = JSON.parse(fs.readFileSync(path.join(k.abgaben, f), 'utf8'));
       if (!ID_RX.test(a.id) || !CODE_RX.test(a.code) || !Array.isArray(a.eintraege)) continue;
-      index.set(a.id, summary(a, f));
+      k.index.set(a.id, summary(a, f));
     } catch (e) { /* unlesbare Datei überspringen */ }
   }
 }
@@ -563,35 +710,50 @@ function cleanEntries(list) {
     .filter((e) => e.titel && e.datum);
 }
 
-// Neu anlegen oder – mit passendem Code – aktualisieren
-async function saveAbgabe(req, res) {
+// „Mia“, „Mia und Ben“, „Mia, Ben und Ida“
+const namesText = (list) => (list.length < 2 ? list.join('') : `${list.slice(0, -1).join(', ')} und ${list[list.length - 1]}`);
+
+// Ein angemeldetes Kind wählt die Gruppe aus der Namensliste der Klasse. Es gehört immer selbst dazu.
+function groupOf(s, wanted) {
+  const ids = new Set((Array.isArray(wanted) ? wanted : []).filter((x) => typeof x === 'string'));
+  ids.add(s.kind.id);
+  const members = s.kinder.filter((c) => ids.has(c.id)).slice(0, 12);
+  if (!members.some((c) => c.id === s.kind.id)) members.unshift(s.kind);
+  return members;
+}
+
+// Neu anlegen oder – mit passendem Code oder als Mitglied der Gruppe – aktualisieren
+async function saveAbgabe(req, res, k, s) {
   if (tooManySaves(req)) return sendJson(res, 429, { fehler: 'Zu viele Speichervorgänge. Bitte kurz warten.' });
   const d = await readJson(req, MAX_SUBMISSION);
-  if ((await readTask()).gesperrt) {
+  if ((await readTask(k)).gesperrt) {
     return sendJson(res, 423, { gesperrt: true, fehler: 'Die Lehrkraft hat die Abgabe beendet. Ihr könnt gerade nichts mehr speichern.' });
   }
-  const von = str(d.von, 120);
+  const group = s && s.kind ? groupOf(s, d.mitglieder) : null;
+  const von = group ? str(namesText(group.map((c) => c.name)), 120) : str(d.von, 120);
   const eintraege = cleanEntries(d.eintraege);
   if (!von) return sendJson(res, 400, { fehler: 'Bitte bei „Erstellt von“ eure Vornamen eintragen.' });
   if (!eintraege.length) return sendJson(res, 400, { fehler: 'Der Zeitstrahl hat noch kein vollständiges Ereignis.' });
-  // Neue Zeitstrahlen kommen gemeinsam in eine Schlange, damit zwei nie denselben Code bekommen
-  return oneAfterAnother(typeof d.id === 'string' ? d.id : '', () => storeAbgabe(res, d, von, eintraege));
+  // Neue Zeitstrahlen einer Klasse kommen gemeinsam in eine Schlange, damit zwei nie denselben Code bekommen
+  const key = `${k.id}/${typeof d.id === 'string' ? d.id : ''}`;
+  return oneAfterAnother(key, () => storeAbgabe(res, k, s, d, von, group, eintraege));
 }
 
-async function storeAbgabe(res, d, von, eintraege) {
+async function storeAbgabe(res, k, s, d, von, group, eintraege) {
   let old = null;
-  if (typeof d.id === 'string' && index.has(d.id)) {
-    old = index.get(d.id);
-    if (old.code !== d.code) return sendJson(res, 403, { fehler: 'Der Code passt nicht zu diesem Zeitstrahl.' });
+  if (typeof d.id === 'string' && k.index.has(d.id)) {
+    old = k.index.get(d.id);
+    const member = s && s.kind && old.mitglieder.includes(s.kind.id);
+    if (!member && old.code !== d.code) return sendJson(res, 403, { fehler: 'Der Code passt nicht zu diesem Zeitstrahl.' });
   } else if (typeof d.id === 'string' && d.id) {
     // Die Lehrkraft hat den Zeitstrahl gelöscht. Nicht still mit neuem Code wieder anlegen:
     // Das iPad fragt die Gruppe und schickt ihn dann ohne Kennung als neuen.
     return sendJson(res, 410, { geloescht: true, fehler: 'Eure Lehrkraft hat diesen Zeitstrahl gelöscht.' });
   }
-  const codes = new Set([...index.values()].map((x) => x.code));
+  const codes = new Set([...k.index.values()].map((x) => x.code));
   let code = old ? old.code : newCode();
   while (!old && codes.has(code)) code = newCode();
-  const task = await readTask();
+  const task = await readTask(k);
   const now = new Date().toISOString();
   const abgabe = {
     id: old ? old.id : crypto.randomBytes(8).toString('hex'),
@@ -600,27 +762,32 @@ async function storeAbgabe(res, d, von, eintraege) {
     thema: old ? old.thema : task.thema || str(d.thema, 140) || 'Ohne Thema',
     titel: str(d.titel, 140),
     von,
+    ...(group ? { mitglieder: group.map((c) => c.id) } : old && old.mitglieder.length ? { mitglieder: old.mitglieder } : {}),
     status: d.status === 'abgegeben' ? 'abgegeben' : 'entwurf',
     rueckmeldung: old ? old.rueckmeldung || '' : '',
     erstellt: old ? old.erstellt : now,
     aktualisiert: now,
     eintraege,
   };
-  await fsp.mkdir(ABGABEN, { recursive: true });
+  await fsp.mkdir(k.abgaben, { recursive: true });
   const datei = abgabeFile(abgabe);
-  await writeAtomic(path.join(ABGABEN, datei), JSON.stringify(abgabe));
+  await writeAtomic(path.join(k.abgaben, datei), JSON.stringify(abgabe));
   // Haben sich die Namen geändert, heißt auch die Datei anders
-  if (old && old.datei !== datei) await fsp.unlink(path.join(ABGABEN, old.datei)).catch(() => {});
-  index.set(abgabe.id, summary(abgabe, datei));
+  if (old && old.datei !== datei) await fsp.unlink(path.join(k.abgaben, old.datei)).catch(() => {});
+  k.index.set(abgabe.id, summary(abgabe, datei));
   const what = abgabe.status === 'abgegeben' ? 'Abgegeben' : 'Zwischengespeichert';
-  console.log(`${time()}  ${what}: „${abgabe.titel || abgabe.thema}“ von ${von} (${eintraege.length} Ereignisse, Code ${code})`);
-  sendJson(res, 200, { id: abgabe.id, code, thema: abgabe.thema, status: abgabe.status, aktualisiert: now });
+  const wo = k.id ? `, ${k.name || k.id}` : '';
+  console.log(`${time()}  ${what}: „${abgabe.titel || abgabe.thema}“ von ${von} (${eintraege.length} Ereignisse, Code ${code}${wo})`);
+  sendJson(res, 200, {
+    id: abgabe.id, code, thema: abgabe.thema, status: abgabe.status, aktualisiert: now,
+    ...(group ? { von, mitglieder: abgabe.mitglieder } : {}), // die Gruppe stellt der Server zusammen
+  });
 }
 
-async function sendAbgabe(res, id) {
+async function sendAbgabe(res, k, id) {
   try {
-    if (!index.has(id)) throw new Error();
-    send(res, 200, await fsp.readFile(path.join(ABGABEN, index.get(id).datei), 'utf8'), 'application/json; charset=utf-8');
+    if (!k.index.has(id)) throw new Error();
+    send(res, 200, await fsp.readFile(path.join(k.abgaben, k.index.get(id).datei), 'utf8'), 'application/json; charset=utf-8');
   } catch (e) {
     sendJson(res, 404, { fehler: 'Diesen Zeitstrahl gibt es nicht mehr.' });
   }
@@ -628,13 +795,13 @@ async function sendAbgabe(res, id) {
 
 // Zeitstrahl zu einem Code suchen. Falsche Codes zählen, damit niemand Codes durchprobiert.
 // Liefert null, wenn die Antwort schon geschickt ist.
-function findByCode(req, res, raw) {
+function findByCode(req, res, k, raw) {
   if (tooManyWrongCodes(req, false)) {
     sendJson(res, 429, { fehler: 'Zu viele falsche Codes. Bitte eine Minute warten.' });
     return null;
   }
   const code = String(raw).toUpperCase();
-  const hit = CODE_RX.test(code) ? [...index.values()].find((x) => x.code === code) : null;
+  const hit = CODE_RX.test(code) ? [...k.index.values()].find((x) => x.code === code) : null;
   if (!hit) {
     tooManyWrongCodes(req);
     sendJson(res, 404, { fehler: 'Zu diesem Code gibt es keinen Zeitstrahl. Bitte den Code prüfen.' });
@@ -642,23 +809,40 @@ function findByCode(req, res, raw) {
   return hit;
 }
 
+// Ein angemeldetes Kind öffnet die Zeitstrahlen seiner Gruppen ohne Code
+function findOwn(res, k, s, id) {
+  const hit = k.index.get(id);
+  if (!hit || !hit.mitglieder.includes(s.kind.id)) {
+    sendJson(res, 404, { fehler: 'Diesen Zeitstrahl gibt es nicht mehr.' });
+    return null;
+  }
+  return hit;
+}
+
+function listOwn(res, k, s) {
+  const list = [...k.index.values()].filter((a) => a.mitglieder.includes(s.kind.id))
+    .sort((a, b) => b.aktualisiert.localeCompare(a.aktualisiert))
+    .map(({ id, thema, titel, von, status, anzahl, aktualisiert }) => ({ id, thema, titel, von, status, anzahl, aktualisiert }));
+  sendJson(res, 200, { abgaben: list });
+}
+
 // Schüler holen ihren Zeitstrahl mit dem Code zurück, um weiterzuarbeiten
-async function loadByCode(req, res, raw) {
-  const hit = findByCode(req, res, raw);
-  if (hit) await sendAbgabe(res, hit.id);
+async function loadByCode(req, res, k, raw) {
+  const hit = findByCode(req, res, k, raw);
+  if (hit) await sendAbgabe(res, k, hit.id);
 }
 
 // Die Lehrkraft schreibt der Gruppe eine kurze Rückmeldung. Die Gruppe sieht sie
 // auf der Schülerseite, sobald sie mit ihrem Code arbeitet.
-async function saveRueckmeldung(req, res, id) {
+async function saveRueckmeldung(req, res, k, id) {
   const d = await readJson(req, 64 * 1024);
-  return oneAfterAnother(id, () => storeRueckmeldung(res, id, str(d.rueckmeldung, 1000)));
+  return oneAfterAnother(`${k.id}/${id}`, () => storeRueckmeldung(res, k, id, str(d.rueckmeldung, 1000)));
 }
 
-async function storeRueckmeldung(res, id, text) {
-  if (!index.has(id)) return sendJson(res, 404, { fehler: 'Diesen Zeitstrahl gibt es nicht mehr.' });
-  const datei = index.get(id).datei;
-  const file = path.join(ABGABEN, datei);
+async function storeRueckmeldung(res, k, id, text) {
+  if (!k.index.has(id)) return sendJson(res, 404, { fehler: 'Diesen Zeitstrahl gibt es nicht mehr.' });
+  const datei = k.index.get(id).datei;
+  const file = path.join(k.abgaben, datei);
   let abgabe;
   try {
     abgabe = JSON.parse(await fsp.readFile(file, 'utf8'));
@@ -667,29 +851,27 @@ async function storeRueckmeldung(res, id, text) {
   }
   abgabe.rueckmeldung = text;
   await writeAtomic(file, JSON.stringify(abgabe));
-  index.set(id, summary(abgabe, datei));
+  k.index.set(id, summary(abgabe, datei));
   console.log(`${time()}  Rückmeldung für „${abgabe.titel || abgabe.thema}“ von ${abgabe.von}: ${text ? `„${text}“` : '(entfernt)'}`);
   sendJson(res, 200, { ok: true, rueckmeldung: text });
 }
 
 // Kurzer Stand für die Schülerseite: Ist die Abgabe beendet? Gibt es eine Rückmeldung?
-async function sendStand(req, res, raw) {
-  const hit = findByCode(req, res, raw);
-  if (!hit) return;
-  const task = await readTask();
+async function sendStand(res, k, hit) {
+  const task = await readTask(k);
   sendJson(res, 200, { status: hit.status, aktualisiert: hit.aktualisiert, rueckmeldung: hit.rueckmeldung || '', gesperrt: task.gesperrt });
 }
 
-const archiveAbgabe = (res, id) => oneAfterAnother(id, () => moveToArchive(res, id));
+const archiveAbgabe = (res, k, id) => oneAfterAnother(`${k.id}/${id}`, () => moveToArchive(res, k, id));
 
-async function moveToArchive(res, id) {
-  await fsp.mkdir(ARCHIVE, { recursive: true });
-  const a = index.get(id);
+async function moveToArchive(res, k, id) {
+  await fsp.mkdir(k.archiv, { recursive: true });
+  const a = k.index.get(id);
   try {
-    const taken = new Set(await fsp.readdir(ARCHIVE));
-    await fsp.rename(path.join(ABGABEN, a.datei), path.join(ARCHIVE, freeName(a.datei.replace(/\.json$/, ''), taken)));
+    const taken = new Set(await fsp.readdir(k.archiv));
+    await fsp.rename(path.join(k.abgaben, a.datei), path.join(k.archiv, freeName(a.datei.replace(/\.json$/, ''), taken)));
   } catch (e) { /* schon entfernt */ }
-  index.delete(id);
+  k.index.delete(id);
   sendJson(res, 200, { ok: true });
 }
 
@@ -702,19 +884,6 @@ function freeName(base, taken) {
   return name;
 }
 
-// Speichervorgänge nacheinander abarbeiten, damit sich zwei nicht in die Quere kommen
-let backupQueue = Promise.resolve();
-
-// Stand der Zeitstrahlen. Er ändert sich mit jeder gespeicherten Änderung. Bearbeiten
-// Laptop und Lehrer-PC gleichzeitig, schickt jedes Gerät den Stand mit, auf dem seine
-// Änderung beruht. Passt er nicht mehr, lädt das Gerät erst den neuen Stand.
-const BOOT = Date.now().toString(36);
-let standNr = 0;
-let stand = `${BOOT}-0`;
-let lastOrder = null;
-
-// Welche Datei gehört zu welchem Zeitstrahl, und wie sah sie zuletzt aus
-const files = new Map(); // id → { datei, hash }
 const hashOf = (text) => crypto.createHash('sha1').update(text).digest('hex');
 
 // Inhalt einer Einzeldatei. Sie lässt sich in der Lehrkraft-Ansicht über „Datei → Öffnen“ einlesen.
@@ -726,91 +895,91 @@ function timelineFile(t) {
   });
 }
 
-function readTimelines() {
+function readTimelines(s) {
   const list = [];
   let names = [];
   try {
-    names = fs.readdirSync(TIMELINES).filter((f) => f.endsWith('.json') && f !== ORDER_FILE);
+    names = fs.readdirSync(s.dir).filter((f) => f.endsWith('.json') && f !== ORDER_FILE);
   } catch (e) {
     return list; // noch keine Zeitstrahlen
   }
   for (const datei of names) {
     try {
-      const text = fs.readFileSync(path.join(TIMELINES, datei), 'utf8');
+      const text = fs.readFileSync(path.join(s.dir, datei), 'utf8');
       const t = JSON.parse(text).timelines[0];
       if (!t || typeof t.id !== 'string' || typeof t.name !== 'string' || typeof t.source !== 'string') continue;
-      if (files.has(t.id)) continue; // doppelte Kennung: erste Datei gilt
-      files.set(t.id, { datei, hash: hashOf(text) });
+      if (s.files.has(t.id)) continue; // doppelte Kennung: erste Datei gilt
+      s.files.set(t.id, { datei, hash: hashOf(text) });
       list.push(t);
     } catch (e) { /* unlesbare Datei überspringen */ }
   }
   return list;
 }
 
-function readOrder() {
+function readOrder(s) {
   try {
-    const o = JSON.parse(fs.readFileSync(path.join(TIMELINES, ORDER_FILE), 'utf8'));
+    const o = JSON.parse(fs.readFileSync(path.join(s.dir, ORDER_FILE), 'utf8'));
     return { activeId: typeof o.activeId === 'string' ? o.activeId : '', reihenfolge: Array.isArray(o.reihenfolge) ? o.reihenfolge : [] };
   } catch (e) {
     return { activeId: '', reihenfolge: [] };
   }
 }
 
-function loadTimelines() {
-  readTimelines();
-  lastOrder = readOrder().reihenfolge.join();
+function loadTimelines(s) {
+  readTimelines(s);
+  s.lastOrder = readOrder(s).reihenfolge.join();
 }
 
-async function loadBackup(res) {
-  await backupQueue; // erst fertig speichern, dann lesen
-  files.clear();
-  const list = readTimelines();
-  if (!list.length) return sendJson(res, 200, { leer: true, stand }); // noch keine Sicherung vorhanden
-  const { activeId, reihenfolge } = readOrder();
+async function loadBackup(res, s) {
+  await s.queue; // erst fertig speichern, dann lesen
+  s.files.clear();
+  const list = readTimelines(s);
+  if (!list.length) return sendJson(res, 200, { leer: true, stand: s.stand }); // noch keine Sicherung vorhanden
+  const { activeId, reihenfolge } = readOrder(s);
   const pos = (t) => {
     const i = reihenfolge.indexOf(t.id);
     return i < 0 ? Infinity : i;
   };
   list.sort((a, b) => pos(a) - pos(b) || a.name.localeCompare(b.name, 'de'));
-  sendJson(res, 200, { app: 'zeitstrahl-werkstatt', activeId, stand, timelines: list });
+  sendJson(res, 200, { app: 'zeitstrahl-werkstatt', activeId, stand: s.stand, timelines: list });
 }
 
 // Speichert nur, was sich geändert hat. Umbenannte Zeitstrahlen bekommen einen
 // neuen Dateinamen, gelöschte wandern nach daten/zeitstrahlen/geloescht.
-async function writeTimelines(d) {
-  await fsp.mkdir(TIMELINES, { recursive: true });
+async function writeTimelines(s, d) {
+  await fsp.mkdir(s.dir, { recursive: true });
   const list = d.timelines.filter((t) => t && typeof t.id === 'string' && t.id
     && typeof t.name === 'string' && typeof t.source === 'string');
   const keep = new Set(list.map((t) => t.id));
   let changed = false;
   const before = async () => {
-    if (!changed) { changed = true; await keepDailyCopy(); }
+    if (!changed) { changed = true; await keepDailyCopy(s); }
   };
 
   // Gelöschte Zeitstrahlen zuerst beiseitelegen, dann ist ihr Dateiname wieder frei
-  for (const [id, f] of [...files]) {
+  for (const [id, f] of [...s.files]) {
     if (keep.has(id)) continue;
     await before();
-    await fsp.mkdir(DELETED, { recursive: true });
-    const gone = new Set(await fsp.readdir(DELETED));
+    await fsp.mkdir(s.deleted, { recursive: true });
+    const gone = new Set(await fsp.readdir(s.deleted));
     try {
-      await fsp.rename(path.join(TIMELINES, f.datei), path.join(DELETED, freeName(f.datei.replace(/\.json$/, ''), gone)));
+      await fsp.rename(path.join(s.dir, f.datei), path.join(s.deleted, freeName(f.datei.replace(/\.json$/, ''), gone)));
     } catch (e) { /* schon weg */ }
-    files.delete(id);
+    s.files.delete(id);
   }
 
   // Dateien behalten ihren Namen, solange der Titel dazu passt
   const taken = new Set();
   const wanted = new Map();
   for (const t of list) {
-    const f = files.get(t.id);
+    const f = s.files.get(t.id);
     if (f && new RegExp(`^${slug(t.name)}(-\\d+)?\\.json$`).test(f.datei)) {
       wanted.set(t.id, f.datei);
       taken.add(f.datei);
     }
   }
   // Umbenannte belegen ihren alten Namen noch, bis die neue Datei geschrieben ist
-  for (const [id, f] of files) if (!wanted.has(id)) taken.add(f.datei);
+  for (const [id, f] of s.files) if (!wanted.has(id)) taken.add(f.datei);
   for (const t of list) {
     if (wanted.has(t.id)) continue;
     const datei = freeName(slug(t.name), taken);
@@ -821,25 +990,25 @@ async function writeTimelines(d) {
   for (const t of list) {
     const text = timelineFile(t);
     const hash = hashOf(text);
-    const f = files.get(t.id);
+    const f = s.files.get(t.id);
     const datei = wanted.get(t.id);
     if (f && f.hash === hash && f.datei === datei) continue;
     await before();
-    await writeAtomic(path.join(TIMELINES, datei), text);
-    if (f && f.datei !== datei) await fsp.unlink(path.join(TIMELINES, f.datei)).catch(() => {});
-    files.set(t.id, { datei, hash });
+    await writeAtomic(path.join(s.dir, datei), text);
+    if (f && f.datei !== datei) await fsp.unlink(path.join(s.dir, f.datei)).catch(() => {});
+    s.files.set(t.id, { datei, hash });
   }
   const order = list.map((t) => t.id);
-  await writeAtomic(path.join(TIMELINES, ORDER_FILE), JSON.stringify({
+  await writeAtomic(path.join(s.dir, ORDER_FILE), JSON.stringify({
     activeId: typeof d.activeId === 'string' ? d.activeId : '',
     reihenfolge: order,
   }));
   // Nur ein anderer gezeigter Zeitstrahl ist keine Änderung für die anderen Geräte
-  if (changed || order.join() !== lastOrder) stand = `${BOOT}-${++standNr}`;
-  lastOrder = order.join();
+  if (changed || order.join() !== s.lastOrder) s.stand = `${BOOT}-${++s.standNr}`;
+  s.lastOrder = order.join();
 }
 
-async function saveBackup(req, res) {
+async function saveBackup(req, res, s) {
   const text = await readBody(req, MAX_BACKUP);
   let d;
   try {
@@ -848,15 +1017,15 @@ async function saveBackup(req, res) {
   } catch (e) {
     return sendJson(res, 400, { fehler: 'Ungültige Sicherung.' });
   }
-  const job = backupQueue.then(() => {
+  const job = s.queue.then(() => {
     // Ohne mitgeschickten Stand (die Seite hat noch nichts vom Server geladen) wird einfach gespeichert
-    if (typeof d.stand === 'string' && d.stand !== stand) return false;
-    return writeTimelines(d).then(() => true);
+    if (typeof d.stand === 'string' && d.stand !== s.stand) return false;
+    return writeTimelines(s, d).then(() => true);
   });
-  backupQueue = job.catch(() => {});
+  s.queue = job.catch(() => {});
   try {
-    if (!(await job)) return sendJson(res, 409, { fehler: 'Auf einem anderen Gerät wurde inzwischen etwas geändert.', stand });
-    sendJson(res, 200, { ok: true, stand });
+    if (!(await job)) return sendJson(res, 409, { fehler: 'Auf einem anderen Gerät wurde inzwischen etwas geändert.', stand: s.stand });
+    sendJson(res, 200, { ok: true, stand: s.stand });
   } catch (e) {
     console.error(`${time()}  Speichern der Zeitstrahlen fehlgeschlagen: ${e.message}`);
     sendJson(res, 500, { fehler: 'Speichern auf dem Laptop hat nicht geklappt.' });
@@ -865,11 +1034,11 @@ async function saveBackup(req, res) {
 
 /* ---------- Freigegebener Zeitstrahl für die Schülerseite ---------- */
 
-function readTimelineFile(id) {
-  const f = files.get(id);
+function readTimelineFile(s, id) {
+  const f = s.files.get(id);
   if (!f) return null;
   try {
-    return JSON.parse(fs.readFileSync(path.join(TIMELINES, f.datei), 'utf8')).timelines[0];
+    return JSON.parse(fs.readFileSync(path.join(s.dir, f.datei), 'utf8')).timelines[0];
   } catch (e) {
     return null;
   }
@@ -877,11 +1046,14 @@ function readTimelineFile(id) {
 
 // Die iPads fragen alle 20 s nach. Ist der Zeitstrahl unverändert (gleiche Prüfsumme),
 // geht nur eine kurze Antwort zurück, damit Bilder nicht ständig neu übertragen werden.
-async function sendFreigabe(res, known) {
-  await backupQueue; // erst fertig speichern
-  const { freigabe } = await readTask();
-  const f = freigabe && files.get(freigabe);
-  const t = f && readTimelineFile(freigabe);
+// Der Zeitstrahl kommt aus den eigenen Zeitstrahlen der Lehrkraft, die ihn freigegeben hat.
+async function sendFreigabe(res, k, known) {
+  const { freigabe, freigabeVon } = await readTask(k);
+  const s = !freigabeVon ? LEGACY_STORE : ZENTRALE && SAFE_ID.test(freigabeVon) ? storeCtx(freigabeVon) : null;
+  if (!s) return sendJson(res, 200, { leer: true });
+  await s.queue; // erst fertig speichern
+  const f = freigabe && s.files.get(freigabe);
+  const t = f && readTimelineFile(s, freigabe);
   if (!t) return sendJson(res, 200, { leer: true });
   if (known === f.hash) return sendJson(res, 200, { unveraendert: true, hash: f.hash });
   sendJson(res, 200, { hash: f.hash, name: t.name, source: t.source, images: t.images && typeof t.images === 'object' ? t.images : {} });
@@ -894,22 +1066,130 @@ function dayName(d) {
 }
 
 // Vor der ersten Änderung eines Tages wird der bisherige Stand als Tageskopie
-// abgelegt (daten/sicherungen/2026-10-04/). So lässt sich ein versehentlich
+// abgelegt (daten/sicherungen/2026-10-04/, für Konten aus der Zentrale unter
+// daten/sicherungen/lehrkraefte/<Konto>/). So lässt sich ein versehentlich
 // gelöschter oder veränderter Zeitstrahl zurückholen (Datei → Öffnen).
-async function keepDailyCopy() {
-  const target = path.join(BACKUP_DAYS, dayName(new Date()));
+async function keepDailyCopy(s) {
+  const target = path.join(s.backups, dayName(new Date()));
   if (fs.existsSync(target)) return; // heute schon gesichert
   let names = [];
   try {
-    names = (await fsp.readdir(TIMELINES)).filter((f) => f.endsWith('.json') && f !== ORDER_FILE);
+    names = (await fsp.readdir(s.dir)).filter((f) => f.endsWith('.json') && f !== ORDER_FILE);
   } catch (e) { /* noch nichts gespeichert */ }
   if (!names.length) return;
   await fsp.mkdir(target, { recursive: true });
-  for (const f of names) await fsp.copyFile(path.join(TIMELINES, f), path.join(target, f));
+  for (const f of names) await fsp.copyFile(path.join(s.dir, f), path.join(target, f));
   try {
-    const old = (await fsp.readdir(BACKUP_DAYS)).filter((f) => /^\d{4}-\d\d-\d\d$/.test(f)).sort().reverse().slice(KEEP_DAYS);
-    for (const f of old) await fsp.rm(path.join(BACKUP_DAYS, f), { recursive: true, force: true });
+    const old = (await fsp.readdir(s.backups)).filter((f) => /^\d{4}-\d\d-\d\d$/.test(f)).sort().reverse().slice(KEEP_DAYS);
+    for (const f of old) await fsp.rm(path.join(s.backups, f), { recursive: true, force: true });
   } catch (e) { /* Aufräumen klappt beim nächsten Mal */ }
+}
+
+/* ---------- Anmeldung über die Schulapp-Zentrale ---------- */
+
+// Einmal-Schlüssel: base64url(JSON) "." base64url(HMAC-SHA256(Geheimnis, base64url(JSON))).
+// Er gilt eine Minute und nur einmal (Zufallsnummer „n“).
+const usedNonces = new Map(); // n → Ablauf (Sekunden)
+
+function checkKey(key) {
+  if (!ZENTRALE || typeof key !== 'string' || key.length > 64 * 1024) return null;
+  const parts = key.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const want = crypto.createHmac('sha256', Z_SECRET).update(parts[0]).digest();
+  const got = Buffer.from(parts[1], 'base64url');
+  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return null;
+  let p;
+  try { p = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')); } catch (e) { return null; }
+  const now = Math.floor(Date.now() / 1000);
+  if (!p || p.v !== 1 || p.app !== 'zeitstrahl-werkstatt' || typeof p.exp !== 'number' || p.exp < now || p.exp > now + 300) return null;
+  for (const [n, exp] of usedNonces) if (exp < now) usedNonces.delete(n);
+  if (typeof p.n !== 'string' || !p.n || usedNonces.has(p.n)) return null;
+  usedNonces.set(p.n, p.exp);
+  return p;
+}
+
+// [{id, name}] aus dem Schlüssel, nur mit Kennungen, die auch als Ordnername taugen
+const cleanList = (list, max) => (Array.isArray(list) ? list : [])
+  .filter((x) => x && typeof x.id === 'string' && SAFE_ID.test(x.id) && typeof x.name === 'string')
+  .slice(0, max).map((x) => ({ id: x.id, name: str(x.name, 60) || x.id }));
+
+function setCookie(res, name, token, status, body) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Set-Cookie': `${name}=${token}; Path=/; HttpOnly; SameSite=Strict`,
+    'Cache-Control': 'no-store',
+  });
+  res.end(JSON.stringify(body));
+}
+
+async function zentraleLogin(req, res) {
+  if (tooManyWrongLogins(req, false)) return sendJson(res, 429, { fehler: 'Zu viele Versuche. Bitte eine Minute warten.' });
+  const d = await readJson(req, 64 * 1024);
+  const p = checkKey(d && d.key);
+  const bad = () => {
+    tooManyWrongLogins(req);
+    sendJson(res, 410, { fehler: 'Der Anmelde-Link ist abgelaufen. Bitte die Werkstatt noch einmal aus der Schulapp-Zentrale öffnen.' });
+  };
+  if (!p) return bad();
+  const klassenListe = cleanList(p.klassen, 500);
+  for (const k of klassenListe) klasseCtx(k.id, k.name);
+  dropExpiredSessions();
+  const token = crypto.randomBytes(32).toString('hex');
+  if (p.rolle === 'admin' || p.rolle === 'lehrkraft') {
+    if (typeof p.id !== 'string' || !SAFE_ID.test(p.id)) return bad();
+    if (p.rolle === 'admin') takeOverLegacy(p.id);
+    const z = { id: p.id, name: str(p.name, 80), rolle: p.rolle, klassen: klassenListe };
+    sessions.set(token, { since: Date.now(), z });
+    console.log(`${time()}  Angemeldet über die Zentrale: ${z.name || z.id} (${p.rolle === 'admin' ? 'Admin' : 'Lehrkraft'})`);
+    return setCookie(res, COOKIE, token, 200, { weiter: '/lehrkraft' });
+  }
+  if ((p.rolle === 'kind' || p.rolle === 'klasse') && klassenListe.length) {
+    const klasse = klassenListe[0];
+    let kind = null;
+    let kinder = [];
+    if (p.rolle === 'kind') {
+      if (typeof p.id !== 'string' || !SAFE_ID.test(p.id)) return bad();
+      kinder = cleanList(p.kinder, 200);
+      kind = { id: p.id, name: str(p.name, 60) || p.id };
+      if (!kinder.some((c) => c.id === kind.id)) kinder.push(kind);
+    }
+    studentSessions.set(token, { since: Date.now(), rolle: p.rolle, klasse, kind, kinder });
+    return setCookie(res, STUDENT_COOKIE, token, 200, { weiter: '/beitrag.html' });
+  }
+  return bad();
+}
+
+// „Alle abmelden“ in der Zentrale: die Schüler-Geräte der Klassen melden sich neu an
+async function zentraleLogout(req, res) {
+  const d = await readJson(req, 64 * 1024);
+  const p = checkKey(d && d.key);
+  if (!p || p.rolle !== 'abmelden') return sendJson(res, 403, { fehler: 'Ungültiger Schlüssel.' });
+  const ids = new Set(cleanList(p.klassen, 500).map((k) => k.id));
+  let n = 0;
+  for (const [token, s] of studentSessions) {
+    if (ids.has(s.klasse.id)) { studentSessions.delete(token); n++; }
+  }
+  sendJson(res, 200, { ok: true, abgemeldet: n });
+}
+
+// Die Klasse eines Schüler-Geräts. Ohne Zentrale die eine Klasse in daten/.
+// Mit Zentrale nur nach der Anmeldung über die Zentrale, sonst null.
+function studentKlasse(req) {
+  if (!ZENTRALE) return { k: LEGACY, s: null };
+  const s = studentSession(req);
+  return s ? { k: klasseCtx(s.klasse.id, s.klasse.name), s } : null;
+}
+
+// Wer wofür: die Klassen einer Lehrkraft (Notzugang: alle bekannten), dazu die gewählte
+// (Kopf „X-Klasse“). Leer = bisherige Daten in daten/, nur für Admins.
+const teacherKlassen = (who) => (!ZENTRALE ? [] : who.klassen || diskKlassen());
+
+function teacherKlasse(req, who) {
+  if (!ZENTRALE) return LEGACY;
+  const want = String(req.headers['x-klasse'] || '');
+  if (!want) return who.admin ? LEGACY : null;
+  const k = teacherKlassen(who).find((x) => x.id === want);
+  return k ? klasseCtx(k.id, k.name) : null;
 }
 
 /* ---------- Anfragen verteilen ---------- */
@@ -923,11 +1203,46 @@ async function handle(req, res) {
 
   // Für alle Geräte (Schülerseite)
   if (p === '/api/status' && m === 'GET') return sendJson(res, 200, { app: 'zeitstrahl-werkstatt', ok: true });
-  if (p === '/api/aufgabe' && m === 'GET') return sendJson(res, 200, await readTask());
-  if (p === '/api/freigabe' && m === 'GET') return sendFreigabe(res, url.searchParams.get('hash') || '');
-  if (p === '/api/abgaben' && m === 'POST') return saveAbgabe(req, res);
-  if ((mm = p.match(/^\/api\/abgaben\/code\/([A-Za-z0-9]{1,10})$/)) && m === 'GET') return loadByCode(req, res, mm[1]);
-  if ((mm = p.match(/^\/api\/abgaben\/code\/([A-Za-z0-9]{1,10})\/stand$/)) && m === 'GET') return sendStand(req, res, mm[1]);
+  // Für die Zentrale: Nimmt diese Werkstatt Einmal-Schlüssel an, und hat sie ihr Geheimnis?
+  if (p === '/api/info' && m === 'GET') return sendJson(res, 200, { app: 'zeitstrahl-werkstatt', zentrale: 1, zentraleAktiv: ZENTRALE });
+  if (p === '/api/zentrale/anmelden' && m === 'POST') return zentraleLogin(req, res);
+  if (p === '/api/zentrale/abmelden' && m === 'POST') return zentraleLogout(req, res);
+  // Wer ist dieses Schüler-Gerät?
+  if (p === '/api/ich' && m === 'GET') {
+    const s = studentSession(req);
+    return sendJson(res, 200, {
+      zentrale: ZENTRALE, angemeldet: !!s,
+      ...(s ? { rolle: s.rolle, klasse: s.klasse, kind: s.kind, kinder: s.kind ? s.kinder : [] } : {}),
+    });
+  }
+  // Was die Schülerseite fragt. Fragt die Lehrkraft-Ansicht dasselbe, gilt ihre gewählte Klasse (unten).
+  const schueler = !teacherApi(req) && ((m === 'GET' && (p === '/api/aufgabe' || p === '/api/freigabe'
+    || p.startsWith('/api/abgaben/code/') || p === '/api/eigene' || p.startsWith('/api/eigene/')))
+    || (m === 'POST' && p === '/api/abgaben'));
+  if (schueler) {
+    const st = studentKlasse(req);
+    if (!st) return sendJson(res, 401, { anmelden: true, fehler: 'Bitte die Werkstatt über die Startseite der Schulapp-Zentrale öffnen.' });
+    const { k, s } = st;
+    if (p === '/api/aufgabe' && m === 'GET') return sendJson(res, 200, publicTask(await readTask(k)));
+    if (p === '/api/freigabe' && m === 'GET') return sendFreigabe(res, k, url.searchParams.get('hash') || '');
+    if (p === '/api/abgaben' && m === 'POST') return saveAbgabe(req, res, k, s);
+    if ((mm = p.match(/^\/api\/abgaben\/code\/([A-Za-z0-9]{1,10})$/)) && m === 'GET') return loadByCode(req, res, k, mm[1]);
+    if ((mm = p.match(/^\/api\/abgaben\/code\/([A-Za-z0-9]{1,10})\/stand$/)) && m === 'GET') {
+      const hit = findByCode(req, res, k, mm[1]);
+      return hit ? sendStand(res, k, hit) : undefined;
+    }
+    // Angemeldetes Kind: die Zeitstrahlen der eigenen Gruppen, ohne Code
+    if (p.startsWith('/api/eigene') && m === 'GET') {
+      if (!s || !s.kind) return sendJson(res, 403, { fehler: 'Nur mit Anmeldung über die Zentrale.' });
+      if (p === '/api/eigene') return listOwn(res, k, s);
+      if ((mm = p.match(/^\/api\/eigene\/([a-f0-9]{16})(\/stand)?$/))) {
+        const hit = findOwn(res, k, s, mm[1]);
+        if (!hit) return undefined;
+        return mm[2] ? sendStand(res, k, hit) : sendAbgabe(res, k, hit.id);
+      }
+    }
+    return sendJson(res, 404, { fehler: 'Unbekannte Anfrage.' });
+  }
 
   // Anmelden an einem anderen Gerät (Lehrer-PC)
   // Mit Schrägstrich am Ende würden Stil, Skripte und Anfragen unter /lehrkraft/… gesucht
@@ -938,11 +1253,11 @@ async function handle(req, res) {
   if (p === '/lehrkraft') {
     if (m === 'POST') return login(req, res);
     if (m !== 'GET' && m !== 'HEAD') return send(res, 405, 'Nicht erlaubt');
+    if (hasSession(req)) return sendFile(res, path.join(ROOT, 'index.html'));
     if (isLocal(req)) {
       res.writeHead(302, { Location: '/' }); // am Laptop selbst braucht es kein Passwort
       return res.end();
     }
-    if (hasSession(req)) return sendFile(res, path.join(ROOT, 'index.html'));
     return loginPage(res, url.searchParams.get('hinweis'));
   }
 
@@ -955,20 +1270,37 @@ async function handle(req, res) {
   // Nur für die Lehrkraft: am Laptop oder angemeldet an einem anderen Gerät
   if (p.startsWith('/api/')) {
     if (!teacherApi(req)) return sendJson(res, 403, { fehler: 'Nur am Laptop der Lehrkraft erlaubt.' });
+    const who = whoTeaches(req);
+    const store = storeCtx(who.konto);
     if (p === '/api/abmelden' && m === 'POST') return logout(req, res);
-    if (p === '/api/verbindung' && m === 'GET') return sendJson(res, 200, { port: server.address().port, adressen: lanAddresses() });
-    if (p === '/api/aufgabe' && m === 'PUT') return saveTask(req, res);
+    if (p === '/api/verbindung' && m === 'GET') {
+      return sendJson(res, 200, {
+        port: server.address().port, adressen: lanAddresses(),
+        zentrale: ZENTRALE ? { konto: who.konto, name: who.name, admin: who.admin, klassen: teacherKlassen(who) } : null,
+      });
+    }
+    if (p === '/api/sicherung' && m === 'GET') return loadBackup(res, store);
+    if (p === '/api/sicherung' && m === 'PUT') return saveBackup(req, res, store);
+    // Alles Weitere gehört zur gewählten Klasse
+    const k = teacherKlasse(req, who);
+    if (!k) {
+      if (p === '/api/aufgabe' && m === 'GET') {
+        return sendJson(res, 200, { thema: '', auftrag: '', kategorien: [], gesperrt: false, freigabe: '', freigabeEigen: true, keineKlasse: true });
+      }
+      if (p === '/api/abgaben' && m === 'GET') return sendJson(res, 200, { abgaben: [], stand: store.stand, keineKlasse: true });
+      return sendJson(res, 409, { keineKlasse: true, fehler: 'Bitte oben zuerst eine Klasse wählen.' });
+    }
+    if (p === '/api/aufgabe' && m === 'GET') return sendJson(res, 200, teacherTask(await readTask(k), store));
+    if (p === '/api/aufgabe' && m === 'PUT') return saveTask(req, res, k, store);
     if (p === '/api/abgaben' && m === 'GET') {
-      const list = [...index.values()].sort((a, b) => a.thema.localeCompare(b.thema, 'de') || a.erstellt.localeCompare(b.erstellt));
-      return sendJson(res, 200, { abgaben: list, stand });
+      const list = [...k.index.values()].sort((a, b) => a.thema.localeCompare(b.thema, 'de') || a.erstellt.localeCompare(b.erstellt));
+      return sendJson(res, 200, { abgaben: list, stand: store.stand });
     }
     if ((mm = p.match(/^\/api\/abgaben\/([a-f0-9]{16})$/))) {
-      if (m === 'GET') return sendAbgabe(res, mm[1]);
-      if (m === 'DELETE') return archiveAbgabe(res, mm[1]);
+      if (m === 'GET') return sendAbgabe(res, k, mm[1]);
+      if (m === 'DELETE') return archiveAbgabe(res, k, mm[1]);
     }
-    if ((mm = p.match(/^\/api\/abgaben\/([a-f0-9]{16})\/rueckmeldung$/)) && m === 'PUT') return saveRueckmeldung(req, res, mm[1]);
-    if (p === '/api/sicherung' && m === 'GET') return loadBackup(res);
-    if (p === '/api/sicherung' && m === 'PUT') return saveBackup(req, res);
+    if ((mm = p.match(/^\/api\/abgaben\/([a-f0-9]{16})\/rueckmeldung$/)) && m === 'PUT') return saveRueckmeldung(req, res, k, mm[1]);
     return sendJson(res, 404, { fehler: 'Unbekannte Anfrage.' });
   }
 
@@ -1106,8 +1438,8 @@ async function ensurePassword() {
 async function main() {
   await ensurePassword();
   for (const dir of [DATA, ABGABEN, TIMELINES]) removeTmp(dir);
-  loadIndex();
-  loadTimelines();
+  loadIndex(LEGACY);
+  loadTimelines(LEGACY_STORE);
   listen();
 }
 

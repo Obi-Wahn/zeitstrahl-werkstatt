@@ -144,7 +144,7 @@ body {
   white-space: nowrap;
 }
 .picker { flex: 1 1 200px; max-width: 380px; min-width: 0; }
-.picker select, .freigabe-row select {
+.picker select, .freigabe-row select, .klasse-wahl select {
   font: inherit;
   font-weight: 700;
   color: var(--ink);
@@ -1066,6 +1066,29 @@ body.present .detail-img { max-height: 46vh; }
 .resume-row input { flex: 0 1 180px; font-family: var(--f-mono); text-transform: uppercase; letter-spacing: 0.1em; }
 .save-card > .btn.danger { justify-self: start; }
 
+/* Mit Schulapp-Zentrale: angemeldet, Gruppe aus der Namensliste, eigene Zeitstrahlen */
+.shell.z-locked > :not(.topbar):not(.z-gate) { display: none; }
+.z-gate { display: grid; gap: 10px; max-width: 640px; }
+.z-gate[hidden] { display: none; }
+.z-gate h1 { margin: 0; font-family: var(--f-display); font-size: 28px; }
+.z-gate p { margin: 0; }
+.z-who { margin: 0; font-size: 14px; font-weight: 700; color: var(--ink-soft); }
+.gruppe .kat-choice { --c: var(--board); }
+.gruppe .kat-choice[aria-checked="false"] .sw { background: transparent; box-shadow: inset 0 0 0 1.5px var(--ink-soft); }
+.gruppe .kat-choice[aria-disabled="true"] { cursor: default; }
+.eigene-title { margin: 0; font-size: 14px; font-weight: 700; color: var(--ink-soft); }
+.eigene-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.eigene-list[hidden] { display: none; }
+.eigene-item {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; width: 100%; text-align: left;
+  font: inherit; color: var(--ink); background: var(--sheet); border: 1px solid var(--rule);
+  border-radius: var(--radius); padding: 8px 12px; cursor: pointer;
+}
+.eigene-item[aria-current="true"] { border: 2px solid var(--board); cursor: default; }
+.eigene-item .eigene-name { font-weight: 700; flex: 1 1 200px; }
+.eigene-item .eigene-meta { font-size: 13.5px; color: var(--ink-soft); }
+.eigene-item:focus-visible { outline: 3px solid var(--board); outline-offset: 2px; }
+
 /* ---------- Lehrkraft: Schüler-Zeitstrahlen ---------- */
 
 .editor-own { display: grid; gap: 12px; min-width: 0; }
@@ -1202,6 +1225,11 @@ body.present .empty-more { display: none; }
 
 /* „iPads verbinden“ und „Schüler-Zeitstrahlen“ gehören zusammen */
 .klasse { display: inline-flex; }
+.klasse-wahl select { width: auto; max-width: 180px; }
+.connect-zentrale { margin: 0; color: var(--ink); line-height: 1.5; }
+.connect-zentrale[hidden] { display: none; }
+.klasse-wahl[hidden], .who[hidden] { display: none; }
+.who { font-size: 13px; color: var(--ink-soft); white-space: nowrap; }
 .klasse[hidden] { display: none; }
 .klasse .btn:first-child { border-radius: var(--radius) 0 0 var(--radius); }
 .klasse .btn:last-child { border-radius: 0 var(--radius) var(--radius) 0; margin-left: -1px; }
