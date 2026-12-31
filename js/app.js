@@ -370,7 +370,9 @@
     sel.disabled = !opts.length;
     const who = $('who');
     who.hidden = !server.z.name;
-    who.textContent = server.z.name || '';
+    // Wer angemeldet ist, steht in allen Apps gleich da: 👤 Name · Lehrkraft oder nur 👤 Admin
+    who.innerHTML = server.z.admin ? '👤 Admin' : `👤 <span class="konto-name">${Layout.esc(server.z.name || '')}</span> · Lehrkraft`;
+    who.title = server.z.admin ? 'Angemeldet als Admin' : `Angemeldet als ${server.z.name}, Lehrkraft`;
   }
   async function switchKlasse(id) {
     setKlasse(id);

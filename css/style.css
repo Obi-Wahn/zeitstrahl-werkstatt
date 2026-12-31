@@ -1228,8 +1228,11 @@ body.present .empty-more { display: none; }
 .klasse-wahl select { width: auto; max-width: 180px; }
 .connect-zentrale { margin: 0; color: var(--ink); line-height: 1.5; }
 .connect-zentrale[hidden] { display: none; }
-.klasse-wahl[hidden], .who[hidden] { display: none; }
-.who { font-size: 13px; color: var(--ink-soft); white-space: nowrap; }
+.klasse-wahl[hidden], .konto-wer[hidden] { display: none; }
+.konto-wer { display: inline-flex; align-items: baseline; min-width: 0; font-size: 14px; color: var(--ink-soft); white-space: pre; }
+/* Ein langer Name wird gekürzt, die Rolle dahinter bleibt */
+.konto-name { max-width: 14em; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 880px) { .konto-name { max-width: 8em; } }
 .klasse[hidden] { display: none; }
 .klasse .btn:first-child { border-radius: var(--radius) 0 0 var(--radius); }
 .klasse .btn:last-child { border-radius: 0 var(--radius) var(--radius) 0; margin-left: -1px; }
