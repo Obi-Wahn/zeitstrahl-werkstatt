@@ -25,7 +25,7 @@
  * Lehrkraft auch von einem anderen Gerät im Netz in die Lehrkraft-Ansicht, z. B. vom
  * Lehrer-PC am Beamer oder wenn der Server ohne Bildschirm läuft. Gespeichert wird
  * nur ein Hash in einstellungen.txt.
- * Mit der Schulapp-Zentrale (Umgebungsvariable ZEITSTRAHL_ZENTRALE_SCHLUESSEL) kommen
+ * Mit der Schulapp-Zentrale (Umgebungsvariable ZENTRALE_SCHLUESSEL) kommen
  * Lehrkräfte und Kinder mit einem Einmal-Schlüssel angemeldet an. Dann hat jede Klasse
  * einen eigenen Ordner (daten/klassen) und jede Lehrkraft eigene Zeitstrahlen
  * (daten/lehrkraefte). Siehe „Anmeldung über die Schulapp-Zentrale“ weiter unten.
@@ -58,7 +58,8 @@ const SETTINGS_FILE = path.join(ROOT, 'einstellungen.txt'); // Port und Passwort
 // kommen Lehrkräfte und Kinder mit einem Einmal-Schlüssel angemeldet an, jede Klasse hat
 // einen eigenen Ordner (daten/klassen/<Klasse>) und jede Lehrkraft eigene Zeitstrahlen
 // (daten/lehrkraefte/<Konto>). Ohne Geheimnis bleibt alles wie bisher.
-const Z_SECRET = process.env.ZEITSTRAHL_ZENTRALE_SCHLUESSEL || '';
+// ZENTRALE_SCHLUESSEL gilt für alle Apps, der zweite Name kommt von einer älteren Zentrale.
+const Z_SECRET = process.env.ZENTRALE_SCHLUESSEL || process.env.ZEITSTRAHL_ZENTRALE_SCHLUESSEL || '';
 const ZENTRALE = Z_SECRET.length >= 32;
 const KLASSEN_DIR = path.join(DATA, 'klassen');
 const KONTEN_DIR = path.join(DATA, 'lehrkraefte');
@@ -1340,7 +1341,11 @@ async function handle(req, res) {
   // Für alle Geräte (Schülerseite)
   if (p === '/api/status' && m === 'GET') return sendJson(res, 200, { app: 'zeitstrahl-werkstatt', ok: true });
   // Für die Zentrale: Nimmt diese Werkstatt Einmal-Schlüssel an, und hat sie ihr Geheimnis?
-  if (p === '/api/info' && m === 'GET') return sendJson(res, 200, { app: 'zeitstrahl-werkstatt', zentrale: 1, zentraleAktiv: ZENTRALE });
+  if (p === '/api/info' && m === 'GET') {
+    // „anmeldung“: wohin die Zentrale Lehrkräfte und Kinder schickt. Die Namensliste braucht die Gruppenwahl.
+    return sendJson(res, 200, { app: 'zeitstrahl-werkstatt', zentrale: 1, zentraleAktiv: ZENTRALE,
+      anmeldung: { lehrkraft: '/zentrale.html', schueler: '/zentrale.html', namensliste: true } });
+  }
   if (p === '/api/zentrale/anmelden' && m === 'POST') return zentraleLogin(req, res);
   if (p === '/api/zentrale/abmelden' && m === 'POST') return zentraleLogout(req, res);
   if (p === '/api/zentrale/klasse' && m === 'POST') return zentraleKlasse(req, res);

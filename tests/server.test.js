@@ -60,7 +60,7 @@ function freePort() {
 async function start(dir, env = {}) {
   const port = await freePort();
   const proc = spawn(process.execPath, ['server.js', String(port), '--kein-browser'], {
-    cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ZEITSTRAHL_ZENTRALE_SCHLUESSEL: '', ...env },
+    cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ZENTRALE_SCHLUESSEL: '', ZEITSTRAHL_ZENTRALE_SCHLUESSEL: '', ...env },
   });
   let out = '';
   proc.stdout.on('data', (c) => { out += c; });
@@ -517,7 +517,7 @@ const dateienIn = (ordner) => (fs.existsSync(ordner) ? fs.readdirSync(ordner) : 
       typ: 'zeitstrahl-sicherung', version: 1, timelines: [{ id: 'alt1', name: 'Reformation', source: '1517; Thesen', images: {} }],
     }));
     fs.writeFileSync(path.join(dir, 'daten', 'aufgabe.json'), JSON.stringify({ thema: 'Altes Thema' }));
-    const s = await start(dir, { ZEITSTRAHL_ZENTRALE_SCHLUESSEL: GEHEIM });
+    const s = await start(dir, { ZENTRALE_SCHLUESSEL: GEHEIM });
     const c = client(s.port);
 
     const b64 = (x) => Buffer.from(x).toString('base64url');
@@ -540,7 +540,10 @@ const dateienIn = (ordner) => (fs.existsSync(ordner) ? fs.readdirSync(ordner) : 
     const kind = (cookie) => (method, url, body) => request(s.port, method, url, { body, cookie });
 
     await test('Zentrale: /api/info meldet die Anmeldung per Schlüssel', async () => {
-      assert.deepEqual((await c.schueler('GET', '/api/info')).json, { app: 'zeitstrahl-werkstatt', zentrale: 1, zentraleAktiv: true });
+      assert.deepEqual((await c.schueler('GET', '/api/info')).json, {
+        app: 'zeitstrahl-werkstatt', zentrale: 1, zentraleAktiv: true,
+        anmeldung: { lehrkraft: '/zentrale.html', schueler: '/zentrale.html', namensliste: true },
+      });
     });
 
     await test('Zentrale: falsche, abgelaufene und schon benutzte Schlüssel gelten nicht', async () => {
@@ -723,6 +726,15 @@ const dateienIn = (ordner) => (fs.existsSync(ordner) ? fs.readdirSync(ordner) : 
       assert.equal((await als(s.admin, 'k5a')('GET', '/api/aufgabe')).json.freigabeEigen, true);
     });
 
+    await s.stop();
+  }
+
+  // Eine ältere Zentrale kennt nur den früheren Namen des Geheimnisses
+  {
+    const s = await start(workdir(), { ZEITSTRAHL_ZENTRALE_SCHLUESSEL: 'g'.repeat(40) });
+    await test('Geheimnis unter dem früheren Namen gilt weiter', async () => {
+      assert.equal((await client(s.port).schueler('GET', '/api/info')).json.zentraleAktiv, true);
+    });
     await s.stop();
   }
 
