@@ -1229,7 +1229,9 @@ body.present .empty-more { display: none; }
 .connect-zentrale { margin: 0; color: var(--ink); line-height: 1.5; }
 .connect-zentrale[hidden] { display: none; }
 .klasse-wahl[hidden], .konto-wer[hidden] { display: none; }
-.konto-wer { display: inline-flex; align-items: baseline; min-width: 0; font-size: 14px; color: var(--ink-soft); white-space: pre; }
+.konto-wer { display: inline-flex; align-items: center; min-width: 0; font-size: 14px; color: var(--ink-soft); white-space: pre; }
+.konto-symbol { flex: none; width: 1.7em; height: 1.7em; margin-right: .45em; fill: var(--board); }
+.konto-symbol .achse { fill: none; stroke: var(--cat-1); stroke-width: 1.7; stroke-linecap: round; }
 /* Ein langer Name wird gekürzt, die Rolle dahinter bleibt */
 .konto-name { max-width: 14em; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 880px) { .konto-name { max-width: 8em; } }
