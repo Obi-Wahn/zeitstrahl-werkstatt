@@ -370,8 +370,10 @@
     sel.disabled = !opts.length;
     const who = $('who');
     who.hidden = !server.z.name;
-    // Wer angemeldet ist, steht in allen Apps gleich da: 👤 Name · Lehrkraft oder nur 👤 Admin
-    who.innerHTML = server.z.admin ? '👤 Admin' : `👤 <span class="konto-name">${Layout.esc(server.z.name || '')}</span> · Lehrkraft`;
+    // Wer angemeldet ist, steht in allen Apps gleich da: 👤 Name · Lehrkraft oder nur 👤 Admin.
+    // Das Zeichen ist je App eigen: hier steht die Figur auf der Zeitachse.
+    const symbol = '<svg class="konto-symbol" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5.4" r="4"/><path d="M5.5 17a6.5 6.5 0 0 1 13 0z"/><path class="achse" d="M1 19.7h22M3.5 19.7v3M12 19.7v3M20.5 19.7v3"/></svg>';
+    who.innerHTML = symbol + (server.z.admin ? 'Admin' : `<span class="konto-name">${Layout.esc(server.z.name || '')}</span> · Lehrkraft`);
     who.title = server.z.admin ? 'Angemeldet als Admin' : `Angemeldet als ${server.z.name}, Lehrkraft`;
   }
   async function switchKlasse(id) {
