@@ -88,7 +88,7 @@ Der Browser merkt sich Daten getrennt je Port. Nach einem Wechsel holt die Lehrk
 
 ## Mit der Schulapp-Zentrale
 
-Läuft die Werkstatt in der [Schulapp-Zentrale](https://github.com/Obi-Wahn/schulapp-control-center), gibt die Zentrale ihr beim Start ein Geheimnis mit (Umgebungsvariable `ZEITSTRAHL_ZENTRALE_SCHLUESSEL`, mindestens 32 Zeichen). Dann kennt die Werkstatt die Lehrkräfte und Klassen der Zentrale:
+Läuft die Werkstatt in der [Schulapp-Zentrale](https://github.com/Obi-Wahn/schulapp-control-center), gibt die Zentrale ihr beim Start ein Geheimnis mit (Umgebungsvariable `ZENTRALE_SCHLUESSEL`, bei einer älteren Zentrale `ZEITSTRAHL_ZENTRALE_SCHLUESSEL`, mindestens 32 Zeichen). Dann kennt die Werkstatt die Lehrkräfte und Klassen der Zentrale:
 
 - **Lehrkräfte** kommen über **Admin-Bereich** in der Zentrale ohne Passwort in die Lehrkraft-Ansicht. Jede Lehrkraft hat eigene Zeitstrahlen, die nur sie sieht. Oben wählt sie die Klasse: Thema, Kategorien, der freigegebene Zeitstrahl und die Schüler-Zeitstrahlen gehören zur Klasse. Im Browser bleibt dabei nichts liegen, alles wird auf dem Server gespeichert.
 - **Kinder** kommen über die Kachel auf der Startseite der Zentrale direkt in ihre Klasse. Hat die Klasse eine Kinderliste, sind sie angemeldet: Die Gruppe tippt ihre Mitglieder aus der Namensliste an und findet ihre Zeitstrahlen unter **Eure Zeitstrahlen**, ohne Code, auch auf einem anderen iPad. Ohne Kinderliste bleibt es beim Code, aber nur innerhalb der Klasse. Wer die Schülerseite ohne die Zentrale öffnet, wird dorthin geschickt.
